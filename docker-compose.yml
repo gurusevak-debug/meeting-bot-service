@@ -1,0 +1,35 @@
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: meetbot
+      POSTGRES_USER: meetbot
+      POSTGRES_PASSWORD: meetbot   # dev-only password; override via .env in real deployments
+    volumes:
+      - postgres_data:/var/lib/postgresql/data   # keeps data across restarts
+    ports:
+      - "5432:5432"        # lets you connect from your host machine too, if useful
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U meetbot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy   # wait for Postgres to be ready, not just "started"
+    env_file:
+      - .env
+    environment:
+      # Inside Compose's network, the database's hostname is its SERVICE NAME ("db"),
+      # not localhost. This overrides whatever DATABASE_URL is in your .env file.
+      DATABASE_URL: postgres://meetbot:meetbot@db:5432/meetbot
+    ports:
+      - "8000:8000"
+    network_mode: "${APP_NETWORK_MODE:-bridge}"   # Task 10 used host networking; see note below
+
+volumes:
+  postgres_data:

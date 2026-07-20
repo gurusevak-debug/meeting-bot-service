@@ -12,22 +12,28 @@ https://docs.djangoproject.com/en/5.1/ref/settings/
 
 from pathlib import Path
 
+import environ
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = BASE_DIR.parent  # the meet-bot/ folder, where .env lives
 
+# Read configuration from environment variables, and from a local .env file if it exists.
+env = environ.Env(DEBUG=(bool, False))   # DEBUG is False unless the env says otherwise
+environ.Env.read_env(REPO_ROOT / ".env")
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.1/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
 # Prototype only — not for production.
-SECRET_KEY = 'django-insecure-fiw^ymx*1m2+4p#o_3d&w=t-_v72)ssm1f4t4icvs4@k@z^4s3'
+SECRET_KEY = env("SECRET_KEY", default='django-insecure-dev-only-change-me')
 
 # SECURITY WARNING: don't run with debug turned on in production!
 # Prototype only — not for production.
-DEBUG = True
+DEBUG = env("DEBUG")
 
-ALLOWED_HOSTS = ["localhost", "127.0.0.1", "*"]
+ALLOWED_HOSTS = env.list("ALLOWED_HOSTS", default=["localhost", "127.0.0.1"])
 
 
 # Application definition
@@ -84,6 +90,8 @@ DATABASES = {
     }
 }
 
+if env("DATABASE_URL", default=""):
+    DATABASES["default"] = env.db("DATABASE_URL")
 
 # Password validation
 # https://docs.djangoproject.com/en/5.1/ref/settings/#auth-password-validators

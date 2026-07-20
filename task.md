@@ -1,264 +1,256 @@
-# Task Tracker — Task 10 (very detailed, step by step)
+# Task Tracker — P2: PostgreSQL via Docker Compose
 
-Same structure as before: **What** / **Why** / **Do this** / **You should see**.
-Go slowly, tick `[ ]` → `[x]` when a step works.
+From `ALL_TASKS.md` → Phase A → **P2**. Same structure as always:
+**What** / **Why** / **Do this** / **You should see**. Tick `[ ]` → `[x]` as you go.
 
-> Tasks 1–9 are DONE. The bot joins, transcribes, streams its screen, takes your voice, and
-> can be started over HTTP.  This is the LAST task: put it all in a Docker image.
+**Timeline column:** each subtask lists an expected time range (e.g. "2 min – 5 min"). It's a
+rough guide, not a race — use it to notice if you're speeding up over time, or if one kind of
+step (writing code vs. running commands vs. debugging) is taking you longer than expected.
+
+> P1 (env config) is DONE — `settings.py` already reads `DATABASE_URL` if it's set, and falls
+> back to SQLite if not. P2 makes `DATABASE_URL` point at a real PostgreSQL container.
 > Run everything from the repo root: `/home/auriga/wehaguru/meet-bot`
 
 ---
 
-# TASK 10 — Dockerize & deploy (run it anywhere)
+# P2 — PostgreSQL via Docker Compose
 
 ## The story (read this once, slowly)
 
-Right now the project runs on *your* machine, which happens to have Chrome, Xvfb, x11vnc,
-PulseAudio, etc. To run it on any server (which has none of that, and no monitor), we bundle
-**the app + all those tools** into one **Docker image**. A server can then run that image with
-one command — no manual setup.
+**Timeline: 2 min – 4 min (reading)**
 
-A few ideas:
-- **Docker image** = a frozen box containing the OS packages, Chrome, Python, our code — a
-  ready-to-run snapshot.
-- **Dockerfile** = the recipe that builds the image (a list of install/copy steps).
-- **Container** = a running instance of the image.
-- **Entrypoint** = a small script that runs first every time the container starts (we use it to
-  start PulseAudio and apply DB migrations before launching the web server).
+SQLite is a single file — great for one process, bad once several bots + the API write at the
+same time (we saw `database is locked` symptoms earlier and patched it with WAL). Production
+needs **PostgreSQL**: a real database server that handles many connections and writers safely.
 
-Two things we learned earlier that matter here:
-- **No `--headless` Chrome** — Google Meet blocks it. We run real Chrome on **Xvfb** (an
-  invisible screen). A server has no monitor, so Xvfb is exactly what we need. Each bot still
-  starts its own Xvfb on demand (from Task 5), so the container doesn't need a global one.
-- **Each bot is its own process** — the join API already spawns one process per bot; that works
-  the same inside the container.
+We don't want to force PostgreSQL onto your laptop directly — we run it **in a Docker
+container**, and use **Docker Compose** to describe "the app + the database" as one system you
+start with one command. Because of the P1 work, switching databases is just: **set
+`DATABASE_URL`** — zero code changes.
 
-**Ports note:** the live-view and talk websockets use *random free ports* chosen at runtime, so
-we can't pre-map them with `-p`. The simplest fix for the prototype is `--network host` (Linux),
-which lets the container share the host's network so every port is reachable. (Production would
-use fixed ports + a reverse proxy — noted at the end.)
+New words:
+- **Docker Compose** = a YAML file listing the containers ("services") your app needs, and how
+  they connect. `docker compose up` starts all of them together.
+- **Service** = one container definition inside `docker-compose.yml` (e.g. `db`, `app`).
+- **Volume** = a place Docker stores data *outside* the container, so your database survives
+  even if you rebuild/restart the container.
+- **`DATABASE_URL`** = one string describing how to reach a database:
+  `postgres://<user>:<password>@<host>:<port>/<database_name>`.
 
-What Task 10 delivers: `docker build` + `docker run`, and the whole service works in a container.
+What P2 delivers: `docker compose up` starts Postgres + the app, migrations run against
+Postgres, and your existing tests pass unchanged (they still use SQLite by default — Django
+uses a throwaway test DB either way, so this is safe).
 
 ---
 
 ## Subtasks
 
-### [x] 10.1 — Check Docker is installed
-**Do this:**
-```bash
-docker --version
+### [x] P2.1 — Add the PostgreSQL Python driver
+**Timeline: 2 min – 3 min**
+
+**Why:** Django needs a driver library to actually talk to PostgreSQL. `psycopg` is the
+standard one. (`django-environ`, already installed in P1, already knows how to parse
+`DATABASE_URL` into Django's `DATABASES` format via `env.db()` — no new parsing library needed.)
+
+**Do this:** add this line to `requirements.txt`:
 ```
-**You should see:** a version. If "command not found", install Docker Engine
-(`https://docs.docker.com/engine/install/`) and make sure your user can run it
-(`sudo usermod -aG docker $USER`, then re-login), or prefix commands with `sudo`.
+psycopg[binary]==3.2.3
+```
+Then install it:
+```bash
+venv/bin/pip install -r requirements.txt
+```
+**You should see:** `Successfully installed psycopg-3.2.3 ...` (or "already satisfied").
 
 ---
 
-### [x] 10.2 — Tell Docker what NOT to copy
-**What:** create `.dockerignore` so the build doesn't copy the big/unneeded stuff.
+### [x] P2.2 — Write `docker-compose.yml`
+**Timeline: 5 min – 10 min**
 
-**Why:** copying `venv/` or the local DB into the image is slow and wrong (the image builds its
-own environment).
+**Why:** this file describes the two services (database + app) and how they talk to each other.
 
-**Do this:** create `.dockerignore` in the repo root with:
+**Do this:** create `docker-compose.yml` in the repo root with EXACTLY this:
+
+```yaml
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: meetbot
+      POSTGRES_USER: meetbot
+      POSTGRES_PASSWORD: meetbot   # dev-only password; override via .env in real deployments
+    volumes:
+      - postgres_data:/var/lib/postgresql/data   # keeps data across restarts
+    ports:
+      - "5432:5432"        # lets you connect from your host machine too, if useful
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U meetbot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy   # wait for Postgres to be ready, not just "started"
+    env_file:
+      - .env
+    environment:
+      # Inside Compose's network, the database's hostname is its SERVICE NAME ("db"),
+      # not localhost. This overrides whatever DATABASE_URL is in your .env file.
+      DATABASE_URL: postgres://meetbot:meetbot@db:5432/meetbot
+    ports:
+      - "8000:8000"
+    network_mode: "${APP_NETWORK_MODE:-bridge}"   # Task 10 used host networking; see note below
+
+volumes:
+  postgres_data:
 ```
-venv/
-**/__pycache__/
-*.pyc
-**/db.sqlite3
-.git/
-.kiro/
-*.md
-/tmp/
-```
+
+**Note on `network_mode`:** Task 10 used `--network host` so bots' random live/talk ports were
+reachable. Compose's default (`bridge`) is safer/more normal but ports must be published
+explicitly. For this task we only care about the **database connection**, so the default is
+fine; we're not fixing live/talk networking here (that's P6).
 
 **You should see:** the file exists.
 
 ---
 
-### [x] 10.3 — Write the Dockerfile
-**What:** the recipe that installs everything and copies our code.
+### [x] P2.3 — Point `.env` at the Compose database (for running the app OUTSIDE Compose)
+**Timeline: 2 min – 3 min**
 
-**Why:** this is the heart of Task 10. Each block has a comment saying what it does.
+**Why:** you'll often run Django directly on your machine (`venv/bin/python manage.py ...`)
+while Postgres runs in Docker. From your machine, Postgres is reachable at `localhost:5432`
+(because of the `ports:` mapping in P2.2) — not at `db` (that hostname only works *inside*
+Compose's network).
 
-**Do this:** create `Dockerfile` in the repo root with EXACTLY this:
-
-```dockerfile
-FROM ubuntu:22.04
-
-ENV DEBIAN_FRONTEND=noninteractive
-WORKDIR /app
-
-# 1) System packages: Python, Chrome's runtime libs, the virtual screen (Xvfb),
-#    the live-view stack (x11vnc + websockify + noVNC), and audio (PulseAudio).
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-pip \
-    wget ca-certificates gnupg unzip \
-    xvfb x11-xkb-utils xfonts-base fonts-liberation libvulkan1 xdg-utils \
-    x11vnc novnc websockify \
-    pulseaudio pulseaudio-utils \
-    libnss3 libgbm1 libasound2 \
-    && rm -rf /var/lib/apt/lists/*
-
-# 2) Google Chrome (stable). Selenium Manager will fetch the matching chromedriver at runtime.
-RUN wget -q -O /tmp/chrome.deb \
-      https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
-    && apt-get update && apt-get install -y /tmp/chrome.deb \
-    && rm -f /tmp/chrome.deb && rm -rf /var/lib/apt/lists/*
-
-# 3) Python dependencies (copied first so this layer is cached when only code changes).
-COPY requirements.txt /app/requirements.txt
-RUN pip3 install --no-cache-dir -r /app/requirements.txt
-
-# 4) The app code and the entrypoint script.
-COPY meet_bot /app/meet_bot
-COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh
-
-# 5) Run as a non-root user (PulseAudio and Chrome behave better; safer too).
-RUN useradd -m -u 1000 app && chown -R app:app /app
-USER app
-
-EXPOSE 8000
-ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
-# Default command: the web server (the join API). Override to run a single CLI bot.
-CMD ["python3", "/app/meet_bot/manage.py", "runserver", "0.0.0.0:8000"]
+**Do this:** open your local `.env` (not `.env.example`) and add:
 ```
-
-**You should see:** the file exists (build happens in 10.5).
+DATABASE_URL=postgres://meetbot:meetbot@localhost:5432/meetbot
+```
+Also add the same line (commented differently) to `.env.example` so it's documented — open
+`.env.example` and update the database section to:
+```
+# ---- Database ----
+# Leave DATABASE_URL unset to use local SQLite (default).
+# PostgreSQL (Task P2) — via `docker compose up db`, reachable at localhost:5432 from your
+# machine, or at db:5432 from inside another Compose service:
+# DATABASE_URL=postgres://meetbot:meetbot@localhost:5432/meetbot
+```
+**You should see:** both files updated. (`.env` is git-ignored, so only you have it; `.env.example` documents the option for everyone.)
 
 ---
 
-### [x] 10.4 — Write the entrypoint script
-**What:** the script that runs first inside the container.
+### [x] P2.4 — Start just the database and migrate against it
+**Timeline: 3 min – 6 min**
 
-**Why:** before serving requests we must (a) start a PulseAudio server so audio injection
-works, and (b) apply database migrations.
-
-**Do this:** create `docker-entrypoint.sh` in the repo root with EXACTLY this:
-
-```bash
-#!/usr/bin/env bash
-set -e
-
-# 1) Start a PulseAudio server (for Task 8 audio injection). Runs as the non-root user.
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/pulse-$(id -u)}"
-mkdir -p "$XDG_RUNTIME_DIR"
-pulseaudio --start --exit-idle-time=-1 >/dev/null 2>&1 || echo "warning: PulseAudio did not start"
-
-# 2) Apply database migrations (safe to run every start).
-python3 /app/meet_bot/manage.py migrate --noinput
-
-# 3) Run whatever command was given (default: the web server; see CMD in the Dockerfile).
-exec "$@"
-```
-
-**You should see:** the file exists. (Line endings must be LF, not CRLF — if you edited on
-Windows, ensure Unix line endings or the script won't run.)
-
----
-
-### [x] 10.5 — Build the image
-**Do this** (from the repo root):
-```bash
-docker build -t meet-bot .
-```
-**You should see:** the build runs through all steps and ends with something like
-`naming to docker.io/library/meet-bot`. First build is slow (downloads Ubuntu + Chrome).
-
----
-
-### [x] 10.6 — Sanity-check inside the container
-**What:** confirm Django is healthy inside the image (no meeting needed).
+**Why:** prove Postgres works BEFORE wiring the whole app into Compose — smaller step, easier
+to debug if something's wrong.
 
 **Do this:**
 ```bash
-docker run --rm meet-bot python3 /app/meet_bot/manage.py check
-docker run --rm meet-bot python3 /app/meet_bot/manage.py test bots
+docker compose up -d db
+# wait a few seconds for the healthcheck, then:
+docker compose ps
+venv/bin/python meet_bot/manage.py migrate
 ```
-**You should see:** "System check identified no issues", and the test suite ends with `OK`.
-(These override the default CMD, so they just run the check/tests and exit.)
+**You should see:** `docker compose ps` shows `db` as `healthy`; `migrate` applies all
+migrations (same list as before, just against Postgres this time — e.g.
+"Applying bots.0002_bot_last_heartbeat... OK").
 
 ---
 
-### [x] 10.7 — Run the service
-**What:** start the web server (join API) in a container.
-
-**Why the flags:**
-- `--network host` → the web server AND the random live/talk ports are reachable (Linux).
-- `--shm-size=2g` → Chrome crashes with the tiny default shared memory; this fixes it.
+### [X] P2.5 — Verify the app is really using Postgres
+**Timeline: 2 min – 4 min**
 
 **Do this:**
 ```bash
-docker run --rm --network host --shm-size=2g --name meetbot meet-bot
+venv/bin/python meet_bot/manage.py shell -c "from django.conf import settings; print(settings.DATABASES['default']['ENGINE'])"
 ```
-**You should see:** `Starting development server at http://0.0.0.0:8000/`. In another terminal:
-```bash
-curl -s http://127.0.0.1:8000/api/meetings/ | python3 -m json.tool   # -> [] (empty, but works)
-```
+**You should see:** `django.db.backends.postgresql` (not `sqlite3`). If you still see sqlite3,
+your `.env` wasn't updated correctly in P2.3, or you're editing `.env.example` by mistake.
 
 ---
 
-### [x] 10.8 — Live demo: join a real meeting from the container
+### [x] P2.6 — Run the test suite (still safe, still fast)
+**Timeline: 2 min – 3 min**
+
+**Why:** Django tests always use a **throwaway test database**, separate from your real one —
+regardless of engine. So this proves nothing broke, without risking real data.
+
 **Do this:**
-1. With the container running (10.7), start a Google Meet and copy its URL.
-2. Start a bot via the API:
 ```bash
-curl -s -X POST http://127.0.0.1:8000/api/bots/join/ \
-  -H "Content-Type: application/json" \
-  -d '{"meeting_url":"https://meet.google.com/your-code","name":"Docker Bot","max_seconds":300}' \
-  | python3 -m json.tool
+venv/bin/python meet_bot/manage.py test bots
 ```
-3. Admit the bot in your meeting. Poll its status and open the returned URLs:
-```bash
-curl -s http://127.0.0.1:8000/api/bots/<object_id>/ | python3 -m json.tool
-# open live_url / talk_url in a browser; read transcript_url
-```
-4. To see a bot's log inside the container:
-```bash
-docker exec meetbot sh -c "cat /tmp/meetbot_<object_id>.log"
-```
-
-**You should see:** the bot joins from inside the container, records the transcript, and the
-live/talk URLs work — the whole thing running in Docker. 🎉
+**You should see:** all tests pass, same as before (Django will create/destroy a temporary
+Postgres test database automatically).
 
 ---
 
-## Task 10 completion checklist
-- [x] Docker installed.
-- [x] `.dockerignore`, `Dockerfile`, `docker-entrypoint.sh` created.
-- [x] `docker build -t meet-bot .` succeeds.
-- [x] `manage.py check` and `manage.py test bots` pass inside the container.
-- [x] `docker run ... meet-bot` serves the API.
-- [x] (Live) a bot started via the API joins a real meeting from the container.
+### [x] P2.7 — Build and run the WHOLE stack with Compose (app + db together)
+**Timeline: 5 min – 10 min**
 
-When these are checked, Task 10 is DONE — and so is the whole project. 🎉
+**Why:** this is the real production shape — one command starts everything.
+
+**Do this:**
+```bash
+docker compose up --build
+```
+**You should see:** Postgres starts, then the app container starts, runs migrations (via
+`docker-entrypoint.sh` from Task 10), and serves on port 8000. In another terminal:
+```bash
+curl -s http://127.0.0.1:8000/api/meetings/ | python3 -m json.tool
+```
+should return `[]` (empty list, but a real response from the containerized app talking to the
+containerized database). Stop everything with `Ctrl+C`, then `docker compose down` (add
+`-v` only if you intentionally want to delete the database volume/data).
 
 ---
 
-### Production notes (beyond the prototype)
-- **Auth**: the API and live/talk endpoints are unauthenticated. Add token auth before exposing.
-- **Ports**: `--network host` is a prototype shortcut. In production, pin the live/talk port
-  range and publish them, or put a reverse proxy (nginx) in front.
-- **Database**: SWITCH from SQLite to **PostgreSQL** for real multi-user load (SQLite is the
-  single-writer bottleneck we noted in REQUIREMENT.md §12).
-- **Web server**: use **gunicorn** instead of `runserver` for production (`runserver` is
-  dev-only). The `Dockerfile` CMD would become a gunicorn command.
-- **Scale**: each bot ≈ a full Chrome + Xvfb (hundreds of MB–1 GB RAM). Size the host/container
-  limits for the number of concurrent bots.
-- **Chromedriver offline**: Selenium Manager downloads the driver at first run (needs internet).
-  On an air-gapped server, bake a matching `chromedriver` into the image instead.
+### [x] P2.8 — Migrate your existing SQLite data (optional, only if you have data you care about)
+**Timeline: 5 min – 15 min (skip if you have no data worth keeping)**
+
+**Why:** switching databases starts Postgres EMPTY. If your local SQLite has bots/transcripts
+you want to keep, move them over; otherwise skip this subtask entirely.
+
+**Do this (Django's built-in dump/load approach):**
+```bash
+# 1) With DATABASE_URL still pointing at SQLite (temporarily comment it out of .env, or
+#    unset it), dump your data:
+venv/bin/python meet_bot/manage.py dumpdata bots --output=/tmp/bots_backup.json
+
+# 2) Point .env back at Postgres (P2.3), then load it in:
+venv/bin/python meet_bot/manage.py loaddata /tmp/bots_backup.json
+```
+**You should see:** `Installed N object(s) from 1 fixture(s)`. Spot-check with the admin site
+or `manage.py shell`.
+
+---
+
+## P2 completion checklist
+- [x] `psycopg` added and installed.
+- [x] `docker-compose.yml` created (`db` + `app` services, a named volume for Postgres data).
+- [x] `.env` and `.env.example` document `DATABASE_URL` for Postgres.
+- [x] Migrations applied against Postgres directly (P2.4) AND via full Compose (P2.7).
+- [x] `manage.py test bots` passes against Postgres.
+- [x] (Optional) existing SQLite data migrated over.
+
+When these are checked, **mark P2 `[x]` in `ALL_TASKS.md`** (one-line note + date) and stop.
+Next up: **P3 — README.md** (can be done any time; only depends on P1, which is done) or
+continue Phase C planning.
+
+---
 
 ### If you get stuck
-- Build fails downloading Chrome → check internet/proxy; or pin a specific Chrome `.deb` URL.
-- Chrome crashes ("DevToolsActivePort"/"session not created") → make sure you used
-  `--shm-size=2g` and that `--no-sandbox` is in the adapter (it is, from Task 5).
-- `docker-entrypoint.sh: not found` or `exec format error` → the script has Windows line
-  endings; convert to LF.
-- API works but live/talk URLs unreachable → you didn't use `--network host` (the random ports
-  aren't published otherwise).
-- `pulseaudio did not start` warning → audio injection won't work; ensure the container runs as
-  the non-root `app` user (the Dockerfile does this).
-- Totally stuck? Hand this file to a small model: "Do subtask 10.X exactly as written," or paste
-  me the error.
+- `password authentication failed` → check the user/password match in BOTH
+  `docker-compose.yml` and your `.env`'s `DATABASE_URL`.
+- `could not translate host name "db"` when running OUTSIDE Compose → expected; use
+  `localhost` in your local `.env` (P2.3), `db` is only valid *inside* Compose's network.
+- `connection refused` on `localhost:5432` → the `db` container isn't up yet or the `ports:`
+  mapping is missing; run `docker compose ps` and `docker compose logs db`.
+- Tests hang or fail creating the test DB → confirm the `meetbot` Postgres user has permission
+  to create databases (the default Compose Postgres user does, by default).
+- Totally stuck? Hand this file to a small model: "Do subtask P2.X exactly as written," or
+  paste me the error.
