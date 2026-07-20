@@ -46,8 +46,17 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'rest_framework',
+    'rest_framework.authtoken',
     'bots',
 ]
+
+REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": [
+        "rest_framework.authentication.TokenAuthentication",
+    ],
+    # We do NOT set DEFAULT_PERMISSION_CLASSES here — each view/action decides for itself
+    # (see P4.3). This keeps read endpoints open, as documented in the README.
+}
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',

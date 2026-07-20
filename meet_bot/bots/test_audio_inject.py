@@ -1,3 +1,5 @@
+from bots.signing import make_access_token
+
 from unittest import mock
 
 from django.test import SimpleTestCase
@@ -39,11 +41,18 @@ class TalkEndpointTests(APITestCase):
             meeting=self.meeting, name="Bot", role=Bot.Role.TRANSCRIBER,
             settings={"talk": {"ws_port": 7123}},
         )
-        r = self.client.get(f"/api/bots/{bot.object_id}/talk/")
+        token = make_access_token(bot.object_id)
+        r = self.client.get(f"/api/bots/{bot.object_id}/talk/?token={token}")
         self.assertEqual(r.status_code, 200)
         self.assertIn(b"7123", r.content)         # the port got injected into the page
 
     def test_talk_404_when_no_session(self):
         bot = Bot.objects.create(meeting=self.meeting, name="Bot", role=Bot.Role.LISTENER)
-        r = self.client.get(f"/api/bots/{bot.object_id}/talk/")
+        token = make_access_token(bot.object_id)
+        r = self.client.get(f"/api/bots/{bot.object_id}/talk/?token={token}")
         self.assertEqual(r.status_code, 404)
+
+    def test_talk_403_without_token(self):
+        bot = Bot.objects.create(meeting=self.meeting, name="Bot", role=Bot.Role.TRANSCRIBER, settings={"talk": {"ws_port": 7123}})
+        r = self.client.get(f"/api/bots/{bot.object_id}/talk/")
+        self.assertEqual(r.status_code, 403)

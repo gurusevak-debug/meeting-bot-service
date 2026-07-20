@@ -13,6 +13,9 @@ import sys
 from pathlib import Path
 from django.conf import settings
 
+from rest_framework.permissions import IsAuthenticated
+
+from .signing import make_access_token, verify_access_token
 
 TALK_PAGE_HTML = """
 <!doctype html>
@@ -135,23 +138,31 @@ class BotViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=["get"], url_path="live")
     def live(self, request, object_id=None):
         bot = self.get_object()
+        token = request.query_params.get("token", "")
+        if not verify_access_token(token, bot.object_id):
+            return Response({"detail": "Invalid or expired access token."}, status=403)
+
         live = (bot.settings or {}).get("live")
         if not live:
             # 404 = there is no live view right now (bot not running, or it already left).
             return Response({"detail": "No live view available."}, status=404)
-        
+
         return Response(live)
     
     @action(detail=True, methods=["get"], url_path="talk")
     def talk(self, request, object_id=None):
         bot = self.get_object()
+        token = request.query_params.get("token", "")
+        if not verify_access_token(token, bot.object_id):
+            return Response({"detail": "Invalid or expired access token."}, status=403)
+
         talk = (bot.settings or {}).get("talk")
         if not talk:
             return Response({"detail": "No talk session available."}, status=404)
         html = TALK_PAGE_HTML.replace("__WS_PORT__", str(talk["ws_port"]))
         return HttpResponse(html, content_type="text/html")
     
-    @action(detail=False, methods=["post"], url_path="join")
+    @action(detail=False, methods=["post"], url_path="join", permission_classes=[IsAuthenticated])
     def join(self, request):
         # 1) Validate the incoming JSON.
         serializer = JoinRequestSerializer(data=request.data)
@@ -168,10 +179,11 @@ class BotViewSet(viewsets.ReadOnlyModelViewSet):
 
         # 4) Return the bot + helpful URLs (live/talk fill in once the bot is running).
         body = BotSerializer(bot).data
+        access_token = make_access_token(bot.object_id)
         body.update({
             "status_url": f"/api/bots/{bot.object_id}/",
             "transcript_url": f"/api/meetings/{bot.meeting.object_id}/transcript/",
-            "live_url": f"/api/bots/{bot.object_id}/live/",
-            "talk_url": f"/api/bots/{bot.object_id}/talk/",
+            "live_url": f"/api/bots/{bot.object_id}/live/?token={access_token}",
+            "talk_url": f"/api/bots/{bot.object_id}/talk/?token={access_token}",
         })
         return Response(body, status=201)
