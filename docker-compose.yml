@@ -18,6 +18,7 @@ services:
 
   app:
     build: .
+    restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy   # wait for Postgres to be ready, not just "started"
@@ -27,9 +28,39 @@ services:
       # Inside Compose's network, the database's hostname is its SERVICE NAME ("db"),
       # not localhost. This overrides whatever DATABASE_URL is in your .env file.
       DATABASE_URL: postgres://meetbot:meetbot@db:5432/meetbot
+    expose:
+      - "8000"   # reachable to OTHER containers (like proxy), not published to your host
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.app.rule=PathPrefix(`/`)"
+      - "traefik.http.routers.app.entrypoints=websecure"
+      - "traefik.http.routers.app.tls=true"
+      - "traefik.http.services.app.loadbalancer.server.port=8000"
+
+  proxy:
+    # Pinned to 3.6+: Traefik <3.6 hardcodes an old Docker API version and cannot talk to
+    # Docker Engine 29+ (which raised its MINIMUM supported API version). This is a known
+    # upstream bug (traefik/traefik#12253), fixed in 3.6. See the note in task.md P5-fix.
+    image: traefik:v3.6
+    restart: unless-stopped
+    command:
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"   # only route containers with the label above
+      - "--providers.file.filename=/etc/traefik/dynamic.yml"   # load our TLS cert config
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.websecure.address=:443"
+      # Redirect all plain HTTP to HTTPS — nobody should stay on an unencrypted connection.
+      - "--entrypoints.web.http.redirections.entrypoint.to=websecure"
+      - "--entrypoints.web.http.redirections.entrypoint.scheme=https"
     ports:
-      - "8000:8000"
-    network_mode: "${APP_NETWORK_MODE:-bridge}"   # Task 10 used host networking; see note below
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro   # lets Traefik see other containers
+      - ./proxy/dynamic.yml:/etc/traefik/dynamic.yml:ro
+      - ./proxy/certs:/certs:ro
+    depends_on:
+      - app
 
 volumes:
   postgres_data:

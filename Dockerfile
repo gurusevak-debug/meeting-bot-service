@@ -1,7 +1,7 @@
 FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
-WORKDIR /app
+WORKDIR /app/meet_bot
 
 # 1) System packages: Python, Chrome's runtime libs, the virtual screen (Xvfb),
 #    the live-view stack (x11vnc + websockify + noVNC), and audio (PulseAudio).
@@ -36,4 +36,6 @@ USER app
 EXPOSE 8000
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 # Default command: the web server (the join API). Override to run a single CLI bot.
-CMD ["python3", "/app/meet_bot/manage.py", "runserver", "0.0.0.0:8000"]
+# CMD ["python3", "/app/meet_bot/manage.py", "runserver", "0.0.0.0:8000"]
+
+CMD ["daphne", "-b", "0.0.0.0", "-p", "8000", "meet_bot.asgi:application"]

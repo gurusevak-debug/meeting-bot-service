@@ -46,7 +46,7 @@ Goal: 12-factor config and a production-grade database, without changing behavio
 - Depends on: P1
 
 ## Phase B — Documentation
-### [~] P3 — README.md (human-facing)
+### [x] P3 — README.md (human-facing)
 - Why: newcomers must understand what/how/why and be able to build on it.
 - Do: overview, features, architecture diagram, "how it works" flows, tech stack, annotated
   project structure, quick start (local + Docker), API reference, configuration (env vars),
@@ -57,7 +57,7 @@ Goal: 12-factor config and a production-grade database, without changing behavio
 ## Phase C — Single-domain internet access (the deployable service)
 Goal: real users reach the API + live view + talk over HTTPS on one domain, with auth.
 
-### [ ] P4 — Authentication & signed access
+### [x] P4 — Authentication & signed access
 - Why: an internet-exposed service cannot be open. Live/talk URLs must be access-controlled.
 - Do: API auth (DRF Token or JWT) on write endpoints (esp. `/join/`); **signed, expiring
   per-bot URLs** (or token check) for `/live/` and `/talk/`.
@@ -65,14 +65,14 @@ Goal: real users reach the API + live view + talk over HTTPS on one domain, with
   cover allow + deny.
 - Depends on: P1
 
-### [ ] P5 — Reverse proxy + TLS
+### [x] P5 — Reverse proxy + TLS
 - Why: HTTPS is required for `getUserMedia` (mic) on non-localhost, and gives one entry point.
 - Do: add a reverse proxy (Traefik or nginx) to `docker-compose.yml`, terminating TLS
   (self-signed for dev, Let's Encrypt for real domains); route `/api` to the app.
 - Acceptance: `https://<host>/api/...` works through the proxy; HTTP redirects to HTTPS.
 - Depends on: P2
 
-### [ ] P6 — WebSocket gateway for live view + talk on one domain
+### [x] P6 — WebSocket gateway for live view + talk on one domain
 - Why: today live/talk use random localhost ports, unreachable from the internet.
 - Do: serve `/live/<bot_object_id>/` and `/talk/<bot_object_id>/` through the app (ASGI +
   Channels) or the proxy, forwarding to the bot's internal VNC/audio websocket (host:port from
@@ -80,6 +80,27 @@ Goal: real users reach the API + live view + talk over HTTPS on one domain, with
 - Acceptance: a user opens one HTTPS domain and can watch a bot + talk into the meeting; no raw
   ports exposed; access is authenticated.
 - Depends on: P4, P5
+
+### [~] P6.5 — Client UI for live/talk + working static files
+- Why: P6 made the live-view and talk-in **websockets** reachable on one domain, but there is
+  still no page that actually USES them (the noVNC viewer HTML from Task 7 and the mic-capture
+  HTML from Task 8 still point at the old raw-port URLs), and the Django admin/DRF browsable
+  API render unstyled because static files are never collected/served outside `runserver`
+  (`django.contrib.staticfiles` only auto-serves in Django's own dev server; Daphne/production
+  do not, and no WhiteNoise/`collectstatic` step exists yet). Without this, P6 isn't actually
+  usable by a real person yet, even though the underlying gateway works.
+- Do:
+  - A simple (no-CSS-required) Django template served at `/bots/<object_id>/session/` (or
+    similar) that: shows a live screen view (noVNC canvas) using `live_ws_url`; has a
+    "Start talking" / "Pause" button using `talk_ws_url` (adapt Task 8's mic-capture JS to the
+    new websocket path from P6 instead of the old raw port).
+  - Add `whitenoise` (or serve via Traefik) + a `collectstatic` step in `docker-entrypoint.sh`
+    so admin/DRF CSS actually loads in Docker/production, not just under `runserver`.
+- Acceptance: opening the session page for a running bot shows its live screen and lets you
+  start/stop talking, using ONLY the P6 websocket paths (no raw ports); the Django admin site
+  and the DRF browsable API render with their normal CSS when running via Docker Compose (not
+  just `runserver`).
+- Depends on: P6
 
 ## Phase D — Scale-out (multi-server, when needed)
 Goal: run bots across many machines with a real job system.
