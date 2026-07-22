@@ -25,7 +25,7 @@ CAPTION_REGION_SELECTOR = 'div[role="region"][aria-label="Captions"]'
 # Visible text on the button that joins the meeting. We try each one.
 JOIN_BUTTON_TEXTS = ("Join now", "Ask to join")
 # Meet shows this button ONLY when the mic is currently muted. (May need tuning, like captions.)
-TURN_ON_MIC_SELECTOR = 'button[aria-label="Turn on microphone"]'
+TURN_ON_MIC_SELECTOR = 'button[aria-label*="Turn on microphone"]'
 
 
 class GoogleMeetAdapter:
@@ -175,19 +175,34 @@ class GoogleMeetAdapter:
             self._find(TURN_ON_CAPTIONS_SELECTOR) or self._find(TURN_OFF_CAPTIONS_SELECTOR)
         )
     
-    def ensure_unmuted(self) -> None:
-        """Best-effort: if the mic is muted, click to unmute so participants can hear us."""
+    def ensure_unmuted(self, timeout: int = 15, poll_seconds: float = 1.0) -> None:
+        """
+        Best-effort: if the mic is muted, click to unmute so participants can hear us.
+
+        Retries over a window because the toolbar/mic button can appear a moment after
+        admission, and Meet may briefly show popups (e.g. 'Camera unavailable') right after
+        joining. Uses a CONTAINS match because Meet's label includes a keyboard shortcut,
+        e.g. 'Turn on microphone (ctrl + d)'.
+        """
         if self.driver is None:
             return
-        button = self._find(TURN_ON_MIC_SELECTOR)
-        if button is not None:
-            try:
-                button.click()
-                logger.info("Unmuted microphone")
-            except Exception as exc:
-                logger.warning("Unmute click failed: %s", exc)
-        else:
-            logger.info("Microphone already unmuted (or button not found)")
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            # If a 'Turn off microphone' button exists, the mic is already ON -> done.
+            if self._find('button[aria-label*="Turn off microphone"]'):
+                logger.info("Microphone already on")
+                return
+            button = self._find(TURN_ON_MIC_SELECTOR)   # present only when muted
+            if button is not None:
+                try:
+                    button.click()
+                    logger.info("Unmuted microphone")
+                    return
+                except Exception as exc:
+                    logger.warning("Unmute click failed, will retry: %s", exc)
+            time.sleep(poll_seconds)
+        logger.warning("Could not confirm the mic was unmuted within %ss "
+                       "(mic button not found — the aria-label may have changed)", timeout)
     
     def get_display_number(self) -> int | None:
         """Return the Xvfb screen number (e.g. 3), or None if not using a virtual display"""

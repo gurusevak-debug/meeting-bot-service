@@ -185,5 +185,24 @@ class BotViewSet(viewsets.ReadOnlyModelViewSet):
             "transcript_url": f"/api/meetings/{bot.meeting.object_id}/transcript/",
             "live_url": f"/api/bots/{bot.object_id}/live/?token={access_token}",
             "talk_url": f"/api/bots/{bot.object_id}/talk/?token={access_token}",
+            "live_ws_url": f"/ws/bots/{bot.object_id}/live/?token={access_token}",
+            "talk_ws_url": f"/ws/bots/{bot.object_id}/talk/?token={access_token}",
+            "session_url": f"/api/bots/{bot.object_id}/session/?token={access_token}"
         })
+        
         return Response(body, status=201)
+    
+    @action(detail=True, methods=["get"], url_path="session")
+    def session(self, request, object_id=None):
+        from django.shortcuts import render
+
+        bot = self.get_object()
+        token = request.query_params.get("token", "")
+        if not verify_access_token(token, bot.object_id):
+            return Response({"detail": "Invalid or expired access token."}, status=403)
+
+        return render(request, "bots/session.html", {
+            "bot_object_id": bot.object_id,
+            "live_ws_url": f"/ws/bots/{bot.object_id}/live/?token={token}",
+            "talk_ws_url": f"/ws/bots/{bot.object_id}/talk/?token={token}",
+        })

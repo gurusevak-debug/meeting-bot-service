@@ -1,0 +1,107 @@
+<!doctype html>
+<html>
+<head><title>Meet Bot — Live Session</title></head>
+<body style="font-family: sans-serif; padding: 1.5rem; max-width: 700px;">
+  <h2>Bot session: {{ bot_object_id }}</h2>
+
+  <h3>Live screen</h3>
+  <div id="screen-container" style="width:640px; height:360px; border:1px solid #999; background:#000;"></div>
+  <p id="live-log" style="color:#555;"></p>
+
+  <h3>Talk into the meeting</h3>
+  <button id="talk-start">Start talking</button>
+  <button id="talk-stop" disabled>Pause</button>
+  <p id="talk-log" style="color:#555;"></p>
+
+  <!-- Classic (non-module) script FIRST, so it can catch errors from the module below —
+       including a failed import of rfb.js or any of its dependencies. -->
+  <script>
+    window.addEventListener("error", function (e) {
+      var el = document.getElementById("live-log");
+      var msg = e.message || (e.error && e.error.message) || String(e);
+      if (el) el.textContent = "JS error (see console): " + msg;
+    });
+  </script>
+
+  <script type="module">
+    import RFB from "/static/novnc/core/rfb.js";
+    const LIVE_WS_URL = "{{ live_ws_url }}";
+    const TALK_WS_URL = "{{ talk_ws_url }}";
+
+    // ---- Live screen: real noVNC client, decoding the actual VNC/RFB protocol. ----
+    const liveLog = document.getElementById("live-log");
+    let rfb = null;   // module-scoped so the connection object is never garbage-collected
+
+    function connectLive() {
+      const url = (location.protocol === "https:" ? "wss://" : "ws://")
+                  + location.host + LIVE_WS_URL;
+      liveLog.textContent = "Connecting to " + url.split("?")[0] + " ...";
+      try {
+        // Mirror noVNC's own vnc_lite.html: pass the full ws URL + empty credentials.
+        rfb = new RFB(document.getElementById("screen-container"), url,
+                      { credentials: { password: "" } });
+        rfb.scaleViewport = true;   // fit the remote screen into our fixed box
+        rfb.addEventListener("connect", () => {
+          liveLog.textContent = "Connected — showing live screen.";
+        });
+        rfb.addEventListener("disconnect", (e) => {
+          const clean = (e && e.detail) ? e.detail.clean : "?";
+          liveLog.textContent = "Live connection closed (clean=" + clean + ").";
+        });
+        rfb.addEventListener("securityfailure", (e) => {
+          liveLog.textContent = "VNC security failure: " + (e.detail && e.detail.reason);
+        });
+        rfb.addEventListener("credentialsrequired", () => {
+          liveLog.textContent = "Server asked for a VNC password (unexpected — x11vnc uses -nopw).";
+        });
+      } catch (err) {
+        liveLog.textContent = "Failed to start noVNC: " + err;
+      }
+    }
+    connectLive();
+
+    // ---- Talk: capture mic audio and stream it (same approach as Task 8). ----
+    const talkLog = document.getElementById("talk-log");
+    const startBtn = document.getElementById("talk-start");
+    const stopBtn = document.getElementById("talk-stop");
+    let talkWs = null;
+    let audioCtx = null;
+
+    startBtn.onclick = async () => {
+      talkWs = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://")
+                              + location.host + TALK_WS_URL);
+      talkWs.binaryType = "arraybuffer";
+      talkWs.onopen = async () => {
+        talkLog.textContent = "Connected. Requesting microphone...";
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioCtx = new AudioContext({ sampleRate: 16000 });
+        const source = audioCtx.createMediaStreamSource(stream);
+        const proc = audioCtx.createScriptProcessor(4096, 1, 1);
+        source.connect(proc); proc.connect(audioCtx.destination);
+        proc.onaudioprocess = (e) => {
+          const floats = e.inputBuffer.getChannelData(0);
+          const pcm = new Int16Array(floats.length);
+          for (let i = 0; i < floats.length; i++) {
+            const s = Math.max(-1, Math.min(1, floats[i]));
+            pcm[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+          }
+          if (talkWs.readyState === 1) talkWs.send(pcm.buffer);
+        };
+        talkLog.textContent = "Talking — speak now.";
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+      };
+      talkWs.onerror = () => { talkLog.textContent = "Talk connection error."; };
+      talkWs.onclose = () => { talkLog.textContent = "Talk connection closed."; };
+    };
+
+    stopBtn.onclick = () => {
+      if (talkWs) talkWs.close();
+      if (audioCtx) audioCtx.close();
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      talkLog.textContent = "Paused.";
+    };
+  </script>
+</body>
+</html>

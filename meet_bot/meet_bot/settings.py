@@ -35,6 +35,13 @@ DEBUG = env("DEBUG")
 
 ALLOWED_HOSTS = env.list("ALLOWED_HOSTS", default=["localhost", "127.0.0.1"])
 
+# Trust HTTPS status reported by our reverse proxy (Traefik) via this header.
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+# Origins allowed to send state-changing (POST/PUT/etc.) requests through the proxy.
+CSRF_TRUSTED_ORIGINS = env.list(
+    "CSRF_TRUSTED_ORIGINS", default=["https://localhost"]
+)
 
 # Application definition
 
@@ -47,6 +54,7 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'rest_framework',
     'rest_framework.authtoken',
+    'channels',
     'bots',
 ]
 
@@ -60,6 +68,7 @@ REST_FRAMEWORK = {
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -86,7 +95,9 @@ TEMPLATES = [
     },
 ]
 
-WSGI_APPLICATION = 'meet_bot.wsgi.application'
+# WSGI_APPLICATION = 'meet_bot.wsgi.application'
+
+ASGI_APPLICATION = 'meet_bot.asgi.application'
 
 
 # Database
@@ -137,6 +148,17 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/5.1/howto/static-files/
 
 STATIC_URL = 'static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'   # collectstatic gathers everything here
+
+STATICFILES_DIRS = [
+    ("novnc", "/usr/share/novnc"),   # exposes noVNC's JS at /static/novnc/...
+]
+
+STORAGES = {
+    "staticfiles": {
+        "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+    },
+}
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.1/ref/settings/#default-auto-field
