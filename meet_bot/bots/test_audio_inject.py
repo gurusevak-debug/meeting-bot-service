@@ -16,10 +16,42 @@ class AudioInjectorTests(SimpleTestCase):
         mock_run.return_value = mock.Mock(stdout="42\n")
         inj = AudioInjector("vmic_x", 7000)
         inj.create_mic()
-        cmd = mock_run.call_args.args[0]
-        self.assertIn("load-module", cmd)
-        self.assertIn("module-null-sink", cmd)
+        first_cmd = mock_run.call_args_list[0].args[0]
+        self.assertIn("load-module", first_cmd)
+        self.assertIn("module-null-sink", first_cmd)
         self.assertEqual(inj._module_id, "42")
+
+    @mock.patch("bots.live.audio_inject.shutil.which", return_value="/usr/bin/pactl")
+    @mock.patch("bots.live.audio_inject.subprocess.run")
+    def test_create_mic_also_loads_remap_source_for_chrome(self, mock_run, _which):
+        # Chrome on Linux refuses to enumerate/open PulseAudio sources named "*.monitor"
+        # as microphones, so create_mic() must ALSO clone the monitor into a normal
+        # (non-monitor) source via module-remap-source -- this is the fix for TASK-002.
+        mock_run.return_value = mock.Mock(stdout="42\n")
+        inj = AudioInjector("vmic_x", 7000)
+        inj.create_mic()
+        second_cmd = mock_run.call_args_list[1].args[0]
+        self.assertIn("load-module", second_cmd)
+        self.assertIn("module-remap-source", second_cmd)
+        self.assertIn("master=vmic_x.monitor", second_cmd)
+        self.assertIn("source_name=vmic_x_mic", second_cmd)
+        self.assertEqual(inj.mic_source, "vmic_x_mic")
+        self.assertEqual(inj._remap_module_id, "42")
+
+    @mock.patch("bots.live.audio_inject.shutil.which", return_value="/usr/bin/pactl")
+    @mock.patch("bots.live.audio_inject.subprocess.run")
+    def test_stop_unloads_remap_module_and_null_sink_module(self, mock_run, _which):
+        mock_run.return_value = mock.Mock(stdout="42\n")
+        inj = AudioInjector("vmic_x", 7000)
+        inj.create_mic()
+        mock_run.reset_mock()
+        inj.stop()
+        unloaded = [call.args[0] for call in mock_run.call_args_list]
+        self.assertIn(["pactl", "unload-module", "42"], unloaded)
+        # Both modules (null-sink and remap-source) get unloaded; order doesn't matter,
+        # but there must be exactly two unload-module calls (not one, not zero).
+        unload_calls = [c for c in unloaded if c[:2] == ["pactl", "unload-module"]]
+        self.assertEqual(len(unload_calls), 2)
 
     def test_handle_connection_writes_audio_to_pacat(self):
         inj = AudioInjector("vmic_x", 7000)

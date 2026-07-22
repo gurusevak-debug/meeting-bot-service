@@ -19,7 +19,19 @@ class AudioInjector:
     Lets a user talk INTO the meeting from their browser microphone.
 
     browser mic --(PCM over websocket)--> this server --> pacat --> null sink
-    Chrome reads the sink's .monitor as its mic --> participants hear you.
+    Chrome reads a REMAPPED (non-".monitor") clone of the sink's monitor as its mic
+    --> participants hear you.
+
+    Why the remap: Chromium on Linux deliberately refuses to list or open PulseAudio
+    sources named "*.monitor" as microphones (this is intentional upstream behavior,
+    not a bug in our setup — see https://bugs.chromium.org/p/chromium/issues/detail?id=931749).
+    A plain null-sink's only source IS named "<sink>.monitor", so Chrome's own
+    `navigator.mediaDevices.enumerateDevices()` returns an empty audioinput list and
+    `getUserMedia({audio:true})` fails with `NotFoundError`, even though PulseAudio
+    itself is completely healthy. `module-remap-source` clones the monitor into a
+    second source with a normal (non-monitor) name, which Chrome then enumerates and
+    can open normally. Confirmed live: after loading this module, a previously-empty
+    `enumerateDevices()` audioinput list showed our clone, and `getUserMedia` succeeded.
 
     SECURITY: the websocket binds to localhost with no auth (prototype). Do not expose it.
     """
@@ -27,12 +39,14 @@ class AudioInjector:
     def __init__(self, sink_name: str, ws_port: int, host: str = "127.0.0.1",
                  rate: int = 16000, channels: int = 1) -> None:
         self.sink_name = sink_name                 # our virtual mic (a null sink)
-        self.monitor = f"{sink_name}.monitor"      # what Chrome will use as its microphone
+        self.monitor = f"{sink_name}.monitor"      # the sink's raw monitor (Chrome won't use this)
+        self.mic_source = f"{sink_name}_mic"       # non-monitor clone -- THIS is what Chrome uses
         self.ws_port = ws_port                     # browser connects here
         self.host = host
         self.rate = rate                           # audio sample rate (Hz)
         self.channels = channels
-        self._module_id: str | None = None         # PulseAudio module id (to unload later)
+        self._module_id: str | None = None         # null-sink module id (to unload later)
+        self._remap_module_id: str | None = None   # remap-source module id (to unload later)
         self._pacat: subprocess.Popen | None = None
         self._server = None
         self._thread: threading.Thread | None = None
@@ -48,6 +62,19 @@ class AudioInjector:
         )
         self._module_id = result.stdout.strip()   # e.g. "42"; needed to remove it later
         logger.info("Virtual mic created: %s (module %s)", self.sink_name, self._module_id)
+
+        # Clone the monitor into a non-monitor-named source so Chrome will list/open it
+        # (see the class docstring for why this is required, not optional).
+        remap_result = subprocess.run(
+            ["pactl", "load-module", "module-remap-source",
+             f"master={self.monitor}",
+             f"source_name={self.mic_source}",
+             "source_properties=device.description=Virtual_Microphone"],
+            capture_output=True, text=True, check=True,
+        )
+        self._remap_module_id = remap_result.stdout.strip()
+        logger.info("Chrome-visible mic source ready: %s (module %s)",
+                    self.mic_source, self._remap_module_id)
 
     # ---- 2) the audio server: start AFTER the bot has joined ------------
     def start_server(self) -> None:
@@ -92,6 +119,9 @@ class AudioInjector:
             except subprocess.TimeoutExpired:
                 self._pacat.kill()
             self._pacat = None
+        if self._remap_module_id is not None:
+            subprocess.run(["pactl", "unload-module", self._remap_module_id])
+            self._remap_module_id = None
         if self._module_id is not None:
             subprocess.run(["pactl", "unload-module", self._module_id])
             self._module_id = None

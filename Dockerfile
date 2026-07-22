@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     wget ca-certificates gnupg unzip \
     xvfb x11-xkb-utils xfonts-base fonts-liberation libvulkan1 xdg-utils \
     x11vnc novnc websockify \
-    pulseaudio pulseaudio-utils \
+    pulseaudio pulseaudio-utils libasound2-plugins alsa-utils \
     libnss3 libgbm1 libasound2 \
     && rm -rf /var/lib/apt/lists/*
 
@@ -19,6 +19,20 @@ RUN wget -q -O /tmp/chrome.deb \
       https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
     && apt-get update && apt-get install -y /tmp/chrome.deb \
     && rm -f /tmp/chrome.deb && rm -rf /var/lib/apt/lists/*
+
+# 2.5) Point ALSA at PulseAudio system-wide, so Chrome's ALSA device list includes
+#      our PulseAudio virtual microphone instead of finding zero devices.
+RUN printf 'pcm.!default {\n  type pulse\n}\nctl.!default {\n  type pulse\n}\n' \
+      > /etc/asound.conf
+
+# 2.6) Chrome policy: explicitly allow audio capture. Without this, Chrome's WebRTC
+#      layer can silently never open a capture stream from our virtual mic even
+#      though PulseAudio and the permission auto-accept flag are both already working
+#      (confirmed via `pactl list source-outputs` staying empty despite Chrome being
+#      connected to PulseAudio). This is a STATIC policy file — no code/flag changes.
+RUN mkdir -p /etc/opt/chrome/policies/managed && \
+    printf '{\n  "AudioCaptureAllowed": true\n}\n' \
+      > /etc/opt/chrome/policies/managed/audio_capture.json
 
 # 3) Python dependencies (copied first so this layer is cached when only code changes).
 COPY requirements.txt /app/requirements.txt
@@ -39,3 +53,8 @@ ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 # CMD ["python3", "/app/meet_bot/manage.py", "runserver", "0.0.0.0:8000"]
 
 CMD ["daphne", "-b", "0.0.0.0", "-p", "8000", "meet_bot.asgi:application"]
+
+# Make PulseAudio's address available to every process, including
+# `docker compose exec` sessions (not just the entrypoint's own shell).
+ENV XDG_RUNTIME_DIR=/tmp/pulse-runtime
+ENV PULSE_SERVER=unix:/tmp/pulse-runtime/pulse/native

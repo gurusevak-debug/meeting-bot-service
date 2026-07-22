@@ -102,6 +102,27 @@ Goal: real users reach the API + live view + talk over HTTPS on one domain, with
   just `runserver`).
 - Depends on: P6
 
+## Phase C.5 — Container audio bug fixes (out-of-band, tracked here)
+
+### [x] TASK-002 — Chrome/Selenium not detecting the container's virtual microphone
+- Why: the bot's audio (PulseAudio virtual mic, already working at the OS level — see the
+  P6.5-era Dockerfile/entrypoint fixes) never actually got captured by Chrome inside Docker;
+  Google Meet showed "no microphone" for the bot even though it worked when run directly on the
+  host. Confirmed root cause (found via Chrome DevTools Protocol inspection of Chrome's own
+  device list, not guessed): Chromium on Linux deliberately refuses to list/open PulseAudio
+  sources named "*.monitor" as microphones (documented upstream behavior, chromium bug 931749).
+  Our virtual mic's only source was named exactly that way.
+- Do: `AudioInjector.create_mic()` (`bots/live/audio_inject.py`) now also loads
+  `module-remap-source` to clone the monitor into a non-monitor-named source
+  (`<sink>_mic`), which Chrome enumerates normally; `BotController` points Chrome's
+  `PULSE_SOURCE` at that new source. See `task-002-chrome-mic-detection.md` for full detail,
+  including the disproven first attempt (a Chrome `AudioCaptureAllowed` policy, reverted).
+- Acceptance: `pactl list source-outputs short` shows an active stream from the bot's Chrome
+  automatically (no manual `pactl` step) — verified on a freshly rebuilt image via a real bot
+  launched through `/api/bots/join/`; 71/71 tests pass; `manage.py check` clean.
+- Depends on: — (fixes a regression/gap found while testing the already-shipped Docker audio
+  setup; not blocked on anything else in this backlog)
+
 ## Phase D — Scale-out (multi-server, when needed)
 Goal: run bots across many machines with a real job system.
 

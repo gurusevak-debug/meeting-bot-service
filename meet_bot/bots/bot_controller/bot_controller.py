@@ -212,8 +212,11 @@ class BotController:
             self._audio = AudioInjector(sink_name=f"vmic_{self.bot.object_id}", ws_port=ws_port)
             self._audio.create_mic()
             # Tell Chrome (which we launch next) to use our virtual mic as its microphone.
-            os.environ["PULSE_SOURCE"] = self._audio.monitor
-            logger.info("Virtual mic ready: %s", self._audio.monitor)
+            # Must be the non-".monitor" remapped source (self._audio.mic_source) --
+            # Chrome on Linux refuses to enumerate/open PulseAudio sources literally named
+            # "*.monitor" (see the docstring in audio_inject.py for the confirmed reason).
+            os.environ["PULSE_SOURCE"] = self._audio.mic_source
+            logger.info("Virtual mic ready: %s", self._audio.mic_source)
         except Exception as exc:
             logger.warning("Could not create virtual mic: %s", exc)
             self._audio = None
