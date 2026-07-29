@@ -1,270 +1,212 @@
-# Task: Fix "no microphone found" for the Selenium bot inside Docker
+# task.md — P6.6 follow-up: stop duplicate & non-final Utterance rows
 
-## Assumptions (stated up front — confirm before proceeding)
+Continues **P6.6** in `ALL_TASKS.md`. The per-speaker tracker shipped, but the DB now has many
+duplicate rows (same text, new `source_uuid` each poll) and lots of `is_final=0` rows.
 
-1. **PulseAudio is the audio backend** (already true in this repo — `pulseaudio` and
-   `pulseaudio-utils` are already installed in the `Dockerfile`, and `AudioInjector`
-   already creates a virtual mic with `pactl load-module module-null-sink`). This task
-   does **not** switch backends; it fixes why Chrome can't see the sink that already
-   gets created.
-2. Root cause (verified by reading the real files, not guessed): Chrome uses ALSA to
-   enumerate audio devices, but this container never installs `libasound2-plugins`
-   (the package that lets ALSA talk to PulseAudio) and never points ALSA at PulseAudio
-   via config. Chrome's ALSA layer sees **zero devices**, so it reports "no microphone
-   found" regardless of whether PulseAudio itself is running or has a sink loaded.
-   A second contributing factor: PulseAudio is started once by `docker-entrypoint.sh`
-   (the main process), but Chrome runs later in a **separate detached process**
-   (spawned by `bots/views.py`'s `spawn_bot_process`, per bot). Without a fixed,
-   predictable Pulse socket path, a second process can fail to find the first
-   process's Pulse daemon. Pinning `XDG_RUNTIME_DIR`/`PULSE_SERVER` makes this
-   reliable.
-3. **No host audio device or `privileged: true` is needed.** The mic is a pure
-   software "null sink" (a fake device that exists only in memory) — it has no
-   dependency on host hardware, so no device mapping or extra container privileges
-   are required. This task does not add `privileged: true` anywhere.
-4. This task changes **only**: `Dockerfile`, `docker-entrypoint.sh`. It does **not**
-   change `docker-compose.yml` (no new permissions/devices are needed — see #3), and
-   it does **not** touch any Python/Selenium code (`google_meet_adapter.py`,
-   `audio_inject.py`, `bot_controller.py` are already correct and stay untouched).
+## What is actually wrong (confirmed from the code + the live db.sqlite3)
+1. `CaptionTracker.observe()` starts a NEW caption line every poll while a *finished* caption is
+   still on screen (Google Meet keeps it visible). Each new line = new `caption_id` = new
+   `source_uuid` = a new DB row with the same text. (DB showed `You-43..You-54`, all identical.)
+2. At meeting end, `manager.flush()` persists EVERY pending entry, including the leftover
+   `is_final=False` ones. (DB showed 108 `is_final=0` rows vs 5 `is_final=1`.)
+
+Fix = two small code changes (no Redis, no new services). Legend: `[ ]` todo, `[~]` doing,
+`[x]` done. Run from repo root with `venv/bin/python meet_bot/manage.py ...`.
+
+> Note on Redis: not needed for this bug. The `ClosedCaptionManager` is already the in-memory
+> buffer that "only stores finalized text". Redis-backed durability (surviving a hard crash) is
+> a separate, optional future task — see the last section. Do NOT add it to fix these duplicates.
 
 ---
 
-## Step 1 — Add the missing ALSA-to-PulseAudio bridge package
+## Task 1 — Write the failing tests first
 
-**What:** Install `libasound2-plugins`, the package that lets ALSA (which Chrome uses
-to list audio devices) forward to PulseAudio.
-
-**Why:** Without this package, Chrome's audio device list is always empty, no matter
-how PulseAudio is configured. This is the primary cause of "no microphone found."
-
-**Do this:** open `Dockerfile`. Find this block:
-```dockerfile
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-pip \
-    wget ca-certificates gnupg unzip \
-    xvfb x11-xkb-utils xfonts-base fonts-liberation libvulkan1 xdg-utils \
-    x11vnc novnc websockify \
-    pulseaudio pulseaudio-utils \
-    libnss3 libgbm1 libasound2 \
-    && rm -rf /var/lib/apt/lists/*
+- [x] 1a. In `meet_bot/bots/test_caption_tracker.py`, add this test to the `CaptionTrackerTests`
+  class. It reproduces bug #1 (a finished caption that stays on screen must NOT create new rows):
+```python
+    def test_finished_caption_still_on_screen_makes_no_new_lines(self):
+        row = [{"speaker_id": "You", "speaker_name": "You", "text": "Test book."}]
+        self.tracker.observe(row)          # line appears
+        self.clock.advance(3.0)
+        finals = self.tracker.observe(row) # unchanged 3s -> finalize once
+        self.assertEqual(len(finals), 1)
+        self.assertTrue(finals[0]["is_final"])
+        first_caption_id = finals[0]["caption_id"]
+        # Meet keeps showing the SAME finished caption for many more polls:
+        extra = []
+        for _ in range(10):
+            self.clock.advance(1.0)
+            extra += self.tracker.observe(row)
+        self.assertEqual(extra, [])        # <-- no new events at all
+        # and if the same person says something NEW, it's a new caption id:
+        self.clock.advance(1.0)
+        nxt = self.tracker.observe([{"speaker_id": "You", "speaker_name": "You", "text": "Bye."}])
+        self.assertEqual(len(nxt), 1)
+        self.assertNotEqual(nxt[0]["caption_id"], first_caption_id)
 ```
-Replace it with (only one line added: `libasound2-plugins`):
-```dockerfile
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-pip \
-    wget ca-certificates gnupg unzip \
-    xvfb x11-xkb-utils xfonts-base fonts-liberation libvulkan1 xdg-utils \
-    x11vnc novnc websockify \
-    pulseaudio pulseaudio-utils libasound2-plugins \
-    libnss3 libgbm1 libasound2 \
-    && rm -rf /var/lib/apt/lists/*
-```
+  Verify (must FAIL now): `venv/bin/python meet_bot/manage.py test bots.test_caption_tracker.CaptionTrackerTests.test_finished_caption_still_on_screen_makes_no_new_lines`
 
-**How to verify this worked:** you can't verify this in isolation yet — it's checked
-together with Step 2 in the "How to verify" line below Step 2. (Installing the package
-alone does nothing until ALSA is told to use it, which is Step 2.)
+- [x] 1b. In `meet_bot/bots/test_caption_manager.py`, add this self-contained class. It
+  reproduces bug #2 (flush must not persist non-final captions):
+```python
+class FlushOnlyPersistsFinalTests(SimpleTestCase):
+    def test_flush_does_not_save_nonfinal_captions(self):
+        from bots.bot_controller.closed_caption_manager import ClosedCaptionManager
+        saved = []
+        mgr = ClosedCaptionManager(save_utterance_callback=saved.append)
+        mgr.upsert_caption({
+            "device_id": "You", "caption_id": "7", "speaker_name": "You",
+            "text": "half a sentence", "is_final": False,
+        })
+        mgr.flush()
+        self.assertEqual(saved, [])  # nothing non-final should be written
+```
+  (If `SimpleTestCase` isn't already imported at the top of the file, add
+  `from django.test import SimpleTestCase`.)
+  Verify (must FAIL now): `venv/bin/python meet_bot/manage.py test bots.test_caption_manager.FlushOnlyPersistsFinalTests`
+
+## Task 2 — Fix the tracker (bug #1)
+
+- [x] 2a. In `meet_bot/bots/bot_controller/caption_tracker.py`, replace the WHOLE `observe`
+  method with this version (only the "new line" branching changed — a finished line that shows
+  the same text is now ignored instead of starting a new caption):
+```python
+    def observe(self, rows: list[dict]) -> list[dict]:
+        """Feed the latest on-screen caption rows. Returns events for the manager."""
+        now = self._now()
+        events: list[dict] = []
+        present_ids: set[str] = set()
+
+        for row in rows:
+            text = (row.get("text") or "").strip()
+            if not text:
+                continue
+
+            sid = row["speaker_id"]
+            name = row.get("speaker_name")
+            present_ids.add(sid)
+
+            state = self._speakers.get(sid)
+
+            # First time we've seen this speaker: start their first line.
+            if state is None:
+                state = _SpeakerState(
+                    caption_id=1, text=text, last_change=now,
+                    finalized=False, last_final_text="", name=name,
+                )
+                self._speakers[sid] = state
+                events.append(self._event(sid, state, is_final=False, text=text))
+                continue
+
+            # Their previous line already finished.
+            if state.finalized:
+                # Google Meet leaves a finished caption on screen. If it's the SAME text we
+                # already finalized, it is NOT a new utterance -> ignore it. (This is the line
+                # that used to mint a fresh caption_id every poll and flood the table.)
+                if text == state.last_final_text:
+                    continue
+                # Genuinely new words from this speaker -> start a new line.
+                state.caption_id += 1
+                state.text = text
+                state.last_change = now
+                state.finalized = False
+                state.name = name
+                events.append(self._event(sid, state, is_final=False, text=text))
+                continue
+
+            # Line is still live and the text grew/changed -> keep it live.
+            if text != state.text:
+                state.text = text
+                state.last_change = now
+                state.name = name
+                events.append(self._event(sid, state, is_final=False, text=text))
+                continue
+
+            # Text hasn't changed for long enough -> finish it.
+            if (now - state.last_change) >= self._stable_seconds:
+                event = self._finalize(sid, state)
+                if event is not None:
+                    events.append(event)
+
+        # Any tracked speaker who wasn't on screen this round is done talking.
+        for sid, state in self._speakers.items():
+            if sid in present_ids or state.finalized:
+                continue
+            event = self._finalize(sid, state)
+            if event is not None:
+                events.append(event)
+
+        return events
+```
+  Verify: `venv/bin/python meet_bot/manage.py test bots.test_caption_tracker`
+  (Task 1a's test and all existing tracker tests must pass.)
+
+## Task 3 — Fix the flush (bug #2)
+
+- [x] 3a. In `meet_bot/bots/bot_controller/closed_caption_manager.py`, replace the WHOLE
+  `_save_ready` method with this version (non-final captions are never persisted, even on
+  flush — by meeting end the controller's `tracker.flush()` has already turned every live line
+  into a FINAL event):
+```python
+    def _save_ready(self, flush: bool) -> None:
+        for key, entry in list(self._entries.items()):
+            if entry.saved:
+                # Already saved once. Drop it from memory if it's gone quiet.
+                if _now() - entry.modified_at > self.EVICT_AFTER:
+                    del self._entries[key]
+                continue
+
+            is_final = bool(entry.caption_data.get("is_final"))
+            if not is_final:
+                # Never store a non-final caption. `flush` no longer forces these to save:
+                # anything still non-final here is just an interim snapshot, not a finished
+                # utterance, so we skip it (prevents the is_final=0 duplicate rows).
+                continue
+            if not entry.caption_data.get("text", "").strip():
+                entry.saved = True  # nothing new was said — mark done, don't save a blank row
+                continue
+
+            self._save(entry)
+            entry.saved = True
+```
+  Verify: `venv/bin/python meet_bot/manage.py test bots.test_caption_manager`
+  (Task 1b's test and all existing manager tests must pass.)
+
+## Task 4 — Full verification
+
+- [x] 4a. Run the whole suite and the system check; everything must pass.
+  Verify: `venv/bin/python meet_bot/manage.py test bots && venv/bin/python meet_bot/manage.py check`
+
+## Task 5 — Clean the existing bad rows out of db.sqlite3
+
+- [x] 5a. Back up the DB first (so this is reversible):
+```bash
+cp meet_bot/db.sqlite3 meet_bot/db.sqlite3.bak
+```
+  Verify: `ls -la meet_bot/db.sqlite3.bak`
+- [x] 5b. Delete the non-final rows (the 108 `is_final=0` duplicates). The correct
+  `is_final=1` rows are kept:
+```bash
+sqlite3 meet_bot/db.sqlite3 "DELETE FROM bots_utterance WHERE is_final = 0;"
+```
+  Verify (should print only `1|<count>`, i.e. no `is_final=0` rows remain):
+  `sqlite3 meet_bot/db.sqlite3 "SELECT is_final, COUNT(*) FROM bots_utterance GROUP BY is_final;"`
+
+## Task 6 — Live re-check, then close
+
+- [x] 6a. Run a real bot in a meeting with two people talking; afterwards confirm the transcript
+  has one clean row per spoken utterance and NO repeated/overlapping text:
+  `sqlite3 -separator ' | ' meet_bot/db.sqlite3 "SELECT id, is_final, source_uuid, substr(text,1,60) FROM bots_utterance ORDER BY id DESC LIMIT 20;"`
+  (Expect: distinct utterances, all `is_final=1`, one `source_uuid` per utterance.)
+- [x] 6b. When 4a passes and 6a looks clean, flip P6.6 in `ALL_TASKS.md` to `[x]`.
+  Verify: `grep -n "P6.6" ALL_TASKS.md` shows `### [x] P6.6`.
 
 ---
 
-## Step 2 — Tell ALSA to use PulseAudio by default
-
-**What:** Add a system-wide ALSA config file inside the image that routes ALSA's
-default device to PulseAudio.
-
-**Why:** `libasound2-plugins` (Step 1) provides the *capability* to bridge to
-PulseAudio, but ALSA still needs to be told to actually use it as the default
-device. Without this file, ALSA keeps looking for real hardware (which doesn't exist
-in the container) and still reports no devices.
-
-**Do this:** open `Dockerfile`. Find this block (it comes right after the Chrome
-install step):
-```dockerfile
-# 3) Python dependencies (copied first so this layer is cached when only code changes).
-COPY requirements.txt /app/requirements.txt
-RUN pip3 install --no-cache-dir -r /app/requirements.txt
-```
-Add a NEW block immediately BEFORE it (so the file numbering below shifts by one, but
-you don't need to renumber anything — just add this new block above the one shown):
-```dockerfile
-# 2.5) Point ALSA at PulseAudio system-wide, so Chrome's ALSA device list includes
-#      our PulseAudio virtual microphone instead of finding zero devices.
-RUN printf 'pcm.!default {\n  type pulse\n}\nctl.!default {\n  type pulse\n}\n' \
-      > /etc/asound.conf
-
-# 3) Python dependencies (copied first so this layer is cached when only code changes).
-COPY requirements.txt /app/requirements.txt
-RUN pip3 install --no-cache-dir -r /app/requirements.txt
-```
-
-**How to verify this worked:** after Step 4's rebuild, run:
-```bash
-docker compose run --rm app cat /etc/asound.conf
-```
-You should see:
-```
-pcm.!default {
-  type pulse
-}
-ctl.!default {
-  type pulse
-}
-```
-
----
-
-## Step 3 — Give PulseAudio a fixed, predictable address
-
-**What:** Pin `XDG_RUNTIME_DIR` and `PULSE_SERVER` to a fixed path/value, and export
-them so every later process (Chrome, `pactl`, `pacat` — all started by different,
-separate Python processes) reliably finds the SAME PulseAudio daemon.
-
-**Why:** `docker-entrypoint.sh` already sets `XDG_RUNTIME_DIR` — but only inside its
-own shell. The bot itself runs in a **separate, detached process** started later (see
-`bots/views.py`, `spawn_bot_process`), and Chrome runs in a process spawned by that.
-Without `PULSE_SERVER` pointing at an explicit, fixed socket path, a later process can
-fail to auto-discover the same PulseAudio daemon the entrypoint started — this is the
-second half of "Chrome finds no microphone," and it's intermittent/environment-
-dependent, which matches "works on host, fails in Docker."
-
-**Do this:** open `docker-entrypoint.sh`. Find this block:
-```bash
-# 1) Start a PulseAudio server (for Task 8 audio injection). Runs as the non-root user.
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/pulse-$(id -u)}"
-mkdir -p "$XDG_RUNTIME_DIR"
-pulseaudio --start --exit-idle-time=-1 >/dev/null 2>&1 || echo "warning: PulseAudio did not start"
-```
-Replace it with:
-```bash
-# 1) Start a PulseAudio server (for Task 8 audio injection). Runs as the non-root user.
-#
-# XDG_RUNTIME_DIR and PULSE_SERVER are set to FIXED paths (not left to autodiscovery)
-# because the bot itself, and Chrome inside it, run in SEPARATE processes started later
-# (see bots/views.py's spawn_bot_process) — they must be able to find this exact
-# PulseAudio daemon, not guess at one.
-export XDG_RUNTIME_DIR="/tmp/pulse-runtime"
-export PULSE_SERVER="unix:${XDG_RUNTIME_DIR}/native"
-mkdir -p "$XDG_RUNTIME_DIR"
-pulseaudio --start --exit-idle-time=-1 >/dev/null 2>&1 || echo "warning: PulseAudio did not start"
-```
-
-**How to verify this worked:** after Step 4's rebuild, run:
-```bash
-docker compose exec app sh -c 'echo $PULSE_SERVER; pactl info | head -5'
-```
-You should see `unix:/tmp/pulse-runtime/native` printed, followed by `pactl info`
-output that includes a line starting with `Server String:` and no connection error.
-
----
-
-## Step 4 — Rebuild the image so Steps 1–3 take effect
-
-**What:** Rebuild the `app` image (it bakes in Dockerfile changes) and restart the
-stack.
-
-**Why:** Docker Compose's `app` service builds from the `Dockerfile` at image-build
-time — editing `Dockerfile`/`docker-entrypoint.sh` has no effect until you rebuild.
-
-**Do this:**
-```bash
-cd ~/wehaguru/meet-bot
-docker compose up -d --build app
-```
-
-**How to verify this worked:**
-```bash
-docker compose ps app
-```
-`app` should show `Up`. If it shows `Restarting` or exits immediately, run
-`docker compose logs app` and check for a Python traceback or a PulseAudio startup
-error before continuing.
-
----
-
-## Step 5 — Confirm PulseAudio and the ALSA bridge both work, BEFORE testing with a real bot
-
-**What:** Manually load a test null-sink and confirm ALSA can see it, without
-involving Selenium/Chrome yet. This isolates "is the audio plumbing fixed" from
-"does the bot logic work" (the bot logic is already confirmed working, so we're only
-re-checking the container's audio layer here).
-
-**Do this:**
-```bash
-docker compose exec app pactl load-module module-null-sink sink_name=test_mic
-docker compose exec app pactl list short sinks
-docker compose exec app sh -c "aplay -L | grep -A2 '^pulse'"
-```
-
-**How to verify this worked:**
-- The second command's output must include a line containing `test_mic`.
-- The third command's output must include a block starting with `pulse` (confirms
-  ALSA now lists PulseAudio as a usable device, which is exactly what Chrome needs to
-  see). Example of what you should see:
-  ```
-  pulse
-      PulseAudio Sound Server
-  ```
-- Clean up the test sink so it doesn't linger:
-  ```bash
-  docker compose exec app pactl unload-module module-null-sink
-  ```
-
-**If this step fails:** stop here — do not proceed to Step 6. Paste the output of
-all three commands; the fix needs to be revisited before testing with a real bot.
-
----
-
-## Step 6 — Full end-to-end verification with a real bot
-
-**What:** Start an actual bot through the normal API, exactly as before, and confirm
-Chrome/Meet now detects a microphone.
-
-**Do this:**
-```bash
-curl -X POST https://localhost/api/bots/join/ \
-  -k \
-  -H "Authorization: Token YOUR_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"meeting_url":"https://meet.google.com/your-code","name":"Audio Test Bot","max_seconds":300}' \
-  | python3 -m json.tool
-```
-Wait for the bot to join (poll `GET /api/bots/<object_id>/` until `"state"` is
-`"joined"`), then check its per-bot log for the microphone creation line:
-```bash
-docker compose exec app sh -c 'cat /tmp/meetbot_<object_id>.log' | grep -i "virtual mic"
-```
-
-**How to verify this worked (log check):** you should see a line like:
-```
-Virtual mic created: mic_bot_xxx (module 42)
-```
-with NO error/traceback immediately after it.
-
-**How to verify this worked (in the Meet UI itself):**
-1. Open the bot's `session_url` (from the join response) in your browser to watch its
-   live screen.
-2. In Meet's own UI (visible through the live view), click the microphone/settings
-   icon the bot would use, or check Meet's participant panel — the bot should show as
-   **unmuted and not displaying a "no microphone" warning banner**. Previously this
-   is exactly where Meet reported no device found; now it should show an active
-   (even if silent) audio input.
-3. Optional, most convincing test: open the bot's `talk_url` (or use the session
-   page's "Start talking" button — this already existed and is unrelated to this
-   fix), speak into your OWN microphone, and confirm other real participants in the
-   meeting hear you. This proves audio successfully flows: your mic → the bot's
-   container → the virtual mic → Chrome → Google Meet.
-
-**If Meet still reports no microphone after all of the above:** re-run Step 5's
-commands again (inside the now-running bot's container context is the same image, so
-results should match) and capture `docker compose logs app` from the moment the bot
-joined — paste both before making further changes.
-
----
-
-## Rollback (if something breaks)
-
-All changes are confined to `Dockerfile` and `docker-entrypoint.sh`. To roll back:
-```bash
-git diff Dockerfile docker-entrypoint.sh   # review exactly what changed
-git checkout -- Dockerfile docker-entrypoint.sh
-docker compose up -d --build app
-```
+## Optional / later (NOT part of this fix) — crash-durable transcript cache
+Only if you later want the transcript to survive a HARD crash (SIGKILL/OOM) mid-meeting, where
+the `finally: _save_final_captions()` flush can't run. That is a durability feature, separate
+from this duplicate-rows bug, and overlaps with the planned Redis work in **P7 (Redis + Celery)**.
+If pursued, the shape would be: mirror each finalized caption into Redis keyed by
+`source_uuid`, and on bot startup replay any un-persisted Redis entries into the DB. Track it as
+its own backlog task; do not build it to fix the duplicates above.

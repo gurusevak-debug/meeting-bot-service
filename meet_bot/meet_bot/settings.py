@@ -56,6 +56,7 @@ INSTALLED_APPS = [
     'rest_framework.authtoken',
     'channels',
     'bots',
+    'django_extensions',
 ]
 
 REST_FRAMEWORK = {

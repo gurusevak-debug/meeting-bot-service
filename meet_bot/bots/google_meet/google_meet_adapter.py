@@ -27,6 +27,9 @@ JOIN_BUTTON_TEXTS = ("Join now", "Ask to join")
 # Meet shows this button ONLY when the mic is currently muted. (May need tuning, like captions.)
 TURN_ON_MIC_SELECTOR = 'button[aria-label*="Turn on microphone"]'
 
+CAPTION_ROW_SELECTOR = ".nMcdL"
+CAPTION_SPEAKER_SELECTOR = ".NWpY1d"
+CAPTION_TEXT_SELECTOR = ".ygicle"
 
 class GoogleMeetAdapter:
     """
@@ -149,11 +152,10 @@ class GoogleMeetAdapter:
 
     def read_captions(self) -> list[dict]:
         """
-        Read the caption text currently on screen.
+        Read the caption rows currently on screen, one dict per speaker.
 
-        Returns a list of {"speaker": ..., "text": ...} dicts (possibly empty).
-        For now this reads the whole caption area as one block; Task 6 refines this
-        into per-speaker, finalized transcript lines.
+        Returns a list of {"speaker_id": ..., "speaker_name": ..., "text": ...} dicts
+        (possibly empty). Rows with no caption text are skipped.
         """
         if self.driver is None:
             raise RuntimeError("Call start() before read_captions()")
@@ -161,10 +163,34 @@ class GoogleMeetAdapter:
         region = self._find(CAPTION_REGION_SELECTOR)
         if region is None:
             return []
-        text = (region.text or "").strip()
-        if not text:
+        
+        try:
+            row_elements = region.find_elements(By.CSS_SELECTOR, CAPTION_ROW_SELECTOR)
+        except Exception as exc:
+            logger.debug("Caption row lookup failed (likely a stale/removed DOM node): %s", exc)
             return []
-        return [{"speaker": None, "text": text}]
+        
+        # Meet leaves a finished utterance's row on screen even after a new one from the
+        # same speaker starts, so the same speaker can have more than one row visible at
+        # once. Only the LAST (bottom-most = newest) row for a name can still be live —
+        # any earlier row with that name already finished before this new one appeared.
+        # Keep only the most recent row per speaker (last write wins).
+
+        by_speaker: dict[str, dict] = {}
+
+        for row in row_elements:
+            text = self._first_text(row, CAPTION_TEXT_SELECTOR)
+            if not text:
+                continue
+            speaker_name = self._first_text(row, CAPTION_SPEAKER_SELECTOR) or None
+            speaker_id = speaker_name or "unknown"
+            by_speaker[speaker_id] = {
+                "speaker_id": speaker_id,
+                "speaker_name": speaker_name,
+                "text": text,
+            }
+
+        return list(by_speaker.values())
 
     # ---- small private helpers ------------------------------------------
     def is_in_meeting(self) -> bool:
@@ -223,6 +249,16 @@ class GoogleMeetAdapter:
             )
         except Exception:
             return None
+    
+    def _first_text(self, element, css: str) -> str:
+        try:
+            """Return the stripped text of the first child matching css, or "" if none match."""
+            matches = element.find_elements(By.CSS_SELECTOR, css)
+            return matches[0].text.strip() if matches else ""
+        except Exception as exc:
+            logger.debug("Caption text lookup failed (likely a stale/removed DOM node): %s", exc)
+            return ""
+
 
     def _click_button_with_text(self, texts, timeout: int) -> bool:
         """Keep looking for a <button> whose visible text is one of `texts`, then click it."""

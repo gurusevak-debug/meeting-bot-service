@@ -6,6 +6,9 @@ from bots.google_meet.google_meet_adapter import (
     GoogleMeetAdapter,
     TURN_OFF_CAPTIONS_SELECTOR,
     TURN_ON_CAPTIONS_SELECTOR,
+    CAPTION_REGION_SELECTOR,
+    CAPTION_SPEAKER_SELECTOR,
+    CAPTION_TEXT_SELECTOR
 )
 
 
@@ -74,10 +77,72 @@ class ReadCaptionsTests(SimpleTestCase):
         adapter._find = lambda css: None
         self.assertEqual(adapter.read_captions(), [])
 
-    def test_returns_caption_text_when_present(self):
+    def test_returns_one_dict_per_caption_row(self):
         adapter = GoogleMeetAdapter("https://meet.google.com/x", "Bot")
         adapter.driver = object()
+
+        def make_row(speaker_text, caption_text):
+            speaker_el = mock.Mock()
+            speaker_el.text = speaker_text
+            text_el = mock.Mock()
+            text_el.text = caption_text
+
+            def row_find_elements(by, css):
+                if css == CAPTION_SPEAKER_SELECTOR:
+                    return [speaker_el]
+                if css == CAPTION_TEXT_SELECTOR:
+                    return [text_el]
+                return []
+
+            row = mock.Mock()
+            row.find_elements.side_effect = row_find_elements
+            return row
+
+        row1 = make_row("Alice", "Hello")
+        row2 = make_row("Bob", "Hi")
+
         region = mock.Mock()
-        region.text = "Hello everyone"
-        adapter._find = lambda css: region
-        self.assertEqual(adapter.read_captions(), [{"speaker": None, "text": "Hello everyone"}])
+        region.find_elements.return_value = [row1, row2]
+
+        adapter._find = lambda css: region if css == CAPTION_REGION_SELECTOR else None
+
+        self.assertEqual(
+            adapter.read_captions(),
+            [
+                {"speaker_id": "Alice", "speaker_name": "Alice", "text": "Hello"},
+                {"speaker_id": "Bob", "speaker_name": "Bob", "text": "Hi"},
+            ],
+        )
+
+    def test_keeps_only_latest_row_per_speaker(self):
+        adapter = GoogleMeetAdapter("https://meet.google.com/x", "Bot")
+        adapter.driver = object()
+
+        def make_row(speaker_text, caption_text):
+            speaker_el = mock.Mock()
+            speaker_el.text = speaker_text
+            text_el = mock.Mock()
+            text_el.text = caption_text
+
+            def row_find_elements(by, css):
+                if css == CAPTION_SPEAKER_SELECTOR:
+                    return [speaker_el]
+                if css == CAPTION_TEXT_SELECTOR:
+                    return [text_el]
+                return []
+
+            row = mock.Mock()
+            row.find_elements.side_effect = row_find_elements
+            return row
+
+        older = make_row("Guru Sevak", "What's up?")
+        newer = make_row("Guru Sevak", "Hello!")
+
+        region = mock.Mock()
+        region.find_elements.return_value = [older, newer]
+        adapter._find = lambda css: region if css == CAPTION_REGION_SELECTOR else None
+
+        self.assertEqual(
+            adapter.read_captions(),
+            [{"speaker_id": "Guru Sevak", "speaker_name": "Guru Sevak", "text": "Hello!"}],
+        )

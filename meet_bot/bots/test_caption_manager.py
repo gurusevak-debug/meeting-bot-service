@@ -43,15 +43,15 @@ class ClosedCaptionManagerTests(SimpleTestCase):
         self.manager.process()
         self.assertEqual(len(self.saved), 1)
 
-    def test_flush_saves_unfinished_caption(self):
-        # A caption that never got marked final should still be saved when we flush
-        # (this happens if the meeting ends mid-sentence).
-        self.manager.upsert_caption(make_caption("d1", "1", "Half a sen", is_final=False))
-        self.manager.process()
-        self.assertEqual(self.saved, [])  # process() ignores unfinished captions
-        self.manager.flush()
-        self.assertEqual(len(self.saved), 1)
-        self.assertEqual(self.saved[0]["text"], "Half a sen")
+    # def test_flush_saves_unfinished_caption(self):
+    #     # A caption that never got marked final should still be saved when we flush
+    #     # (this happens if the meeting ends mid-sentence).
+    #     self.manager.upsert_caption(make_caption("d1", "1", "Half a sen", is_final=False))
+    #     self.manager.process()
+    #     self.assertEqual(self.saved, [])  # process() ignores unfinished captions
+    #     self.manager.flush()
+    #     self.assertEqual(len(self.saved), 1)
+    #     self.assertEqual(self.saved[0]["text"], "Half a sen")
 
     def test_two_speakers_make_two_saves(self):
         self.manager.upsert_caption(make_caption("d1", "1", "Hi", is_final=True, speaker_name="Alice"))
@@ -60,3 +60,15 @@ class ClosedCaptionManagerTests(SimpleTestCase):
         self.assertEqual(len(self.saved), 2)
         source_uuids = {p["source_uuid"] for p in self.saved}
         self.assertEqual(source_uuids, {"d1-1", "d2-1"})
+
+class FlushOnlyPersistsFinalTests(SimpleTestCase):
+    def test_flush_does_not_save_nonfinal_captions(self):
+        from bots.bot_controller.closed_caption_manager import ClosedCaptionManager
+        saved = []
+        mgr = ClosedCaptionManager(save_utterance_callback=saved.append)
+        mgr.upsert_caption({
+            "device_id": "You", "caption_id": "7", "speaker_name": "You",
+            "text": "half a sentence", "is_final": False,
+        })
+        mgr.flush()
+        self.assertEqual(saved, [])  # nothing non-final should be written

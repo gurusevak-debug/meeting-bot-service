@@ -146,9 +146,7 @@ class BotController:
         try:
             while adapter.is_in_meeting() and time.time() < deadline:
                 self._heartbeat()
-                lines = adapter.read_captions()
-                text = lines[0]["text"] if lines else ""
-                for event in self.tracker.observe(text):
+                for event in self.tracker.observe(adapter.read_captions()):
                     self.manager.upsert_caption(event)
                 self.manager.process()
                 time.sleep(self.poll_seconds)

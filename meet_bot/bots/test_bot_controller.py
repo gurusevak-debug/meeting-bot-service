@@ -38,7 +38,7 @@ class FakeAdapter:
         if self._read_index < len(self._script):
             text = self._script[self._read_index]
             self._read_index += 1
-            return [{"speaker": None, "text": text}] if text else []
+            return [{"speaker_id": "unknown", "speaker_name": None, "text": text}] if text else []
         return []
     
     def ensure_unmuted(self):

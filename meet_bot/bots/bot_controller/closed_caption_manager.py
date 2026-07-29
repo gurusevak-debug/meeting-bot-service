@@ -78,8 +78,14 @@ class ClosedCaptionManager:
                 continue
 
             is_final = bool(entry.caption_data.get("is_final"))
-            if not is_final and not flush:
-                continue  # still being typed out; wait for more events
+            if not is_final:
+                # Never store a non-final caption. `flush` no longer forces these to save:
+                # anything still non-final here is just an interim snapshot, not a finished
+                # utterance, so we skip it (prevents the is_final=0 duplicate rows).
+                continue
+            if not entry.caption_data.get("text", "").strip():
+                entry.saved = True  # nothing new was said — mark done, don't save a blank row
+                continue
 
             self._save(entry)
             entry.saved = True
