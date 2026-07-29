@@ -106,7 +106,7 @@ Goal: real users reach the API + live view + talk over HTTPS on one domain, with
   just `runserver`).
 - Depends on: P6
 
-### [~] P6.6 — Fix duplicate/overlapping Utterance storage (one row per spoken utterance)
+### [x] P6.6 — Fix duplicate/overlapping Utterance storage (one row per spoken utterance)
 - Why: transcripts currently contain duplicated/overlapping text instead of one row per spoken
   utterance (e.g. row 1 = "Hello", row 2 = "Hello \n Hi"), making transcript export (P12) and
   the new AI voice loop (Phase D) unreliable — the AI phase depends entirely on this table being
@@ -173,7 +173,7 @@ compute cost/latency for no benefit. The AI pipeline reads directly from `Uttera
 Deepgram/Whisper STT task (P17) is only an OPTIONAL fallback transcript source, off the
 critical path.
 
-### [ ] P13 — AI response provider abstraction
+### [x] P13 — AI response provider abstraction
 - Why: generating the bot's reply must not be hard-wired to one vendor; the provider will change
   over time, and the rest of the pipeline should not care which one is used.
 - Do: a pluggable interface that takes recent `Utterance` context for a meeting and returns a
@@ -188,7 +188,7 @@ critical path.
   a mocked provider.
 - Depends on: P6.6
 
-### [ ] P14 — TTS provider abstraction + playback into the meeting
+### [~] P14 — TTS provider abstraction + playback into the meeting
 - Why: the collected reply text must become audible speech in the meeting, and the TTS vendor
   must be swappable like the AI provider.
 - Do: convert the AI's collected reply text into audio and play it through the bot's existing
