@@ -198,7 +198,7 @@ critical path.
   existing talk-in path; provider swappable via config; tested with a mocked TTS backend.
 - Depends on: —
 
-### [~] P15 — Speak / turn-taking decision logic
+### [x] P15 — Speak / turn-taking decision logic
 - Why: deciding WHEN, and whether THIS bot specifically, should respond is not "reply after any
   silence" — it needs a real turn boundary, must ignore the bot's own speech, and must arbitrate
   when multiple bots share a meeting.
@@ -219,7 +219,7 @@ critical path.
   thresholds are configurable; tested.
 - Depends on: P6.6
 
-### [ ] P16 — End-to-end AI voice-loop orchestration
+### [~] P16 — End-to-end AI voice-loop orchestration
 - Why: the pieces above are only useful wired together, per active bot/meeting, with
   conversation state maintained across turns.
 - Do: wire it together — P15 decides a response window is open, P13 is invoked with recent

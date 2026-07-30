@@ -42,7 +42,7 @@ Run from repo root with `venv/bin/python meet_bot/manage.py ...`.
 
 ## Phase A — Config
 
-- [~] A1. Document the silence threshold:
+- [x] A1. Document the silence threshold:
   file: `.env.example`
 ```
 # ---- Turn-taking (P15) ----
@@ -51,7 +51,7 @@ TURN_SILENCE_SECONDS=2.0
 ```
   Verify: `grep -n "TURN_SILENCE_SECONDS" .env.example`
 
-- [ ] A2. Read it in Django (next to the P13/P14 settings):
+- [x] A2. Read it in Django (next to the P13/P14 settings):
   file: `meet_bot/meet_bot/settings.py`
 ```python
 # ---- Turn-taking (P15) ----
@@ -61,7 +61,7 @@ TURN_SILENCE_SECONDS = env.float("TURN_SILENCE_SECONDS", default=2.0)
 
 ## Phase B — Add the per-meeting "active responder" fields (extends election)
 
-- [ ] B1. Add two fields to the `Meeting` model:
+- [x] B1. Add two fields to the `Meeting` model:
   file: `meet_bot/bots/models.py` (inside `class Meeting`)
 ```python
     # Per-turn responder election (P15). The "turn marker" is the timestamp_ms of the last
@@ -76,7 +76,7 @@ TURN_SILENCE_SECONDS = env.float("TURN_SILENCE_SECONDS", default=2.0)
 
 ## Phase C — `turn_boundary_reached` (test-first)
 
-- [ ] C1. Write the failing tests, INCLUDING the required "ignores the bot's own speech" case:
+- [x] C1. Write the failing tests, INCLUDING the required "ignores the bot's own speech" case:
   file: `meet_bot/bots/test_turn_taking.py` (new)
 ```python
 from django.test import TestCase
@@ -116,7 +116,7 @@ class TurnBoundaryTests(TestCase):
 ```
   Verify (must FAIL — module doesn't exist): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.TurnBoundaryTests`
 
-- [ ] C2. Implement the read-only helper + boundary check:
+- [x] C2. Implement the read-only helper + boundary check:
   file: `meet_bot/bots/bot_controller/turn_taking.py`
 ```python
 import time
@@ -147,7 +147,7 @@ def turn_boundary_reached(meeting: Meeting, now_ms: int | None = None) -> bool:
 
 ## Phase D — `claim_turn` (test-first) — the atomicity guard (most important)
 
-- [ ] D1. Write the failing tests. The FIRST is the critical one (two bots, same turn, only one
+- [x] D1. Write the failing tests. The FIRST is the critical one (two bots, same turn, only one
   wins). It proves atomicity by exercising the REAL conditional UPDATE against a real DB row —
   there is no Python check-then-write to mock, so first=True/second=False on the SAME marker can
   only come from the `WHERE active_responder_turn != marker` clause itself:
@@ -183,7 +183,7 @@ class ClaimTurnTests(TestCase):
 ```
   Verify (must FAIL): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.ClaimTurnTests`
 
-- [ ] D2. Implement the atomic claim (one UPDATE statement; no in-memory logic):
+- [x] D2. Implement the atomic claim (one UPDATE statement; no in-memory logic):
   file: `meet_bot/bots/bot_controller/turn_taking.py` (add to the same module)
 ```python
 def claim_turn(meeting: Meeting, bot_identity: str) -> bool:
@@ -207,7 +207,7 @@ def claim_turn(meeting: Meeting, bot_identity: str) -> bool:
 ```
   Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.ClaimTurnTests`
 
-- [ ] D3. (Stronger, optional) Add a real-concurrency test with threads. On SQLite this may
+- [x] D3. (Stronger, optional) Add a real-concurrency test with threads. On SQLite this may
   serialize (WAL + busy-timeout are set in `bots/apps.py`); it is most meaningful against
   Postgres, but even serialized it must never produce two winners:
   file: `meet_bot/bots/test_turn_taking.py` (add a class)
@@ -244,7 +244,7 @@ class ClaimTurnConcurrencyTests(TransactionTestCase):
 
 ## Phase E — Mark the bot's own Participant (the self-identification the repo lacks)
 
-- [ ] E1. Write the failing test that a bot's participant can be flagged, and is then excluded
+- [x] E1. Write the failing test that a bot's participant can be flagged, and is then excluded
   from the silence calc:
   file: `meet_bot/bots/test_turn_taking.py` (add a class)
 ```python
@@ -261,7 +261,7 @@ class MarkBotParticipantTests(TestCase):
 ```
   Verify (must FAIL): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.MarkBotParticipantTests`
 
-- [ ] E2. Implement it (display-name match — this is how the bot's own speech is recognised):
+- [x] E2. Implement it (display-name match — this is how the bot's own speech is recognised):
   file: `meet_bot/bots/bot_controller/turn_taking.py` (add to the same module)
 ```python
 from bots.models import Participant
@@ -283,7 +283,7 @@ def mark_bot_participant(meeting: Meeting, display_name: str) -> int:
 
 ## Phase F — Full offline verification (all real DB, no meeting)
 
-- [ ] F1. Whole suite + system check green:
+- [x] F1. Whole suite + system check green:
   Verify: `venv/bin/python meet_bot/manage.py test bots && venv/bin/python meet_bot/manage.py check`
 
 ## Phase G — LIVE check: two real bots, one real meeting
@@ -291,7 +291,7 @@ def mark_bot_participant(meeting: Meeting, display_name: str) -> int:
 This proves the two acceptance behaviours against reality. Nothing here generates replies or
 audio (that is P16) — you are only observing the two booleans / the DB.
 
-- [ ] G1. Start TWO bots in the SAME test meeting (`POST /api/bots/join/` twice) and admit both.
+- [x] G1. Start TWO bots in the SAME test meeting (`POST /api/bots/join/` twice) and admit both.
   Have a human speak one full sentence, then STOP talking. In a shell, watch the claim outcome:
   `venv/bin/python meet_bot/manage.py shell`
 ```python
@@ -305,10 +305,10 @@ print("botB claim:", claim_turn(m, "bot_B"))   # same turn -> must be False
   Verify: after the human stops for > `TURN_SILENCE_SECONDS`, `boundary?` is True, and exactly
   ONE of the two claims is True (the other False). Check `m.refresh_from_db(); m.active_responder`
   shows the winner. Repeat after a new human sentence → a fresh single winner.
-- [ ] G2. Confirm a natural MID-sentence pause does NOT prematurely return True: while the human
+- [x] G2. Confirm a natural MID-sentence pause does NOT prematurely return True: while the human
   is still speaking (short pauses between words/clauses, each shorter than
   `TURN_SILENCE_SECONDS`), `turn_boundary_reached(m)` should stay False; it flips True only after
   a real full stop. (If short pauses trip it, raise `TURN_SILENCE_SECONDS` in `.env`; the
   smarter semantic-completeness classifier is explicitly out of scope for P15.)
-- [ ] G3. When F1 is green and G1/G2 behave as above, P15's acceptance is met. Leave marking
+- [x] G3. When F1 is green and G1/G2 behave as above, P15's acceptance is met. Leave marking
   P15 done to your normal workflow.md close-out.

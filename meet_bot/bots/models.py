@@ -28,6 +28,11 @@ class Meeting(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
     ended_at = models.DateTimeField(null=True, blank=True)
 
+    # Per-turn responder election (P15). The "turn marker" is the timestamp_ms of the last
+    # human utterance that has been claimed; `active_responder` is the bot object_id that won.
+    active_responder_turn = models.BigIntegerField(default=0)
+    active_responder = models.CharField(max_length=32, blank=True, default="")
+
     def save(self, *args, **kwargs) -> None:
         if not self.object_id:
             self.object_id = generate_object_id(self.OBJECT_ID_PREFIX)

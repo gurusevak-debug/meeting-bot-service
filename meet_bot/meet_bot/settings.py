@@ -52,6 +52,9 @@ TTS_PROVIDER = env("TTS_PROVIDER", default="gemini")
 GEMINI_TTS_MODEL = env("GEMINI_TTS_MODEL", default="gemini-3.1-flash-tts-preview")
 GEMINI_TTS_VOICE = env("GEMINI_TTS_VOICE", default="Kore")
 
+# ---- Turn-taking (P15) ----
+TURN_SILENCE_SECONDS = env.float("TURN_SILENCE_SECONDS", default=2.0)
+
 # Application definition
 
 INSTALLED_APPS = [
@@ -65,7 +68,6 @@ INSTALLED_APPS = [
     'rest_framework.authtoken',
     'channels',
     'bots',
-    # 'django_extensions',
 ]
 
 REST_FRAMEWORK = {
