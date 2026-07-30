@@ -1,314 +1,349 @@
-# task.md — P15: Speak / turn-taking decision logic
+# task.md — P16: End-to-end AI voice-loop orchestration
 
-Expands **P15** in `ALL_TASKS.md`. Produce TWO yes/no answers, nothing more:
-1. `turn_boundary_reached(meeting) -> bool` — has enough silence passed since the last HUMAN
-   utterance to call it a finished turn?
-2. `claim_turn(meeting, bot_identity) -> bool` — is THIS bot instance the one allowed to respond?
-Follow steps top-to-bottom. Legend: `[ ]` todo, `[~]` doing, `[x]` verified done.
+Expands **P16** in `ALL_TASKS.md`. Wire the three finished, already-tested pieces (P13 reply,
+P14 TTS+playback, P15 turn-taking) into one loop so a real spoken turn produces a real spoken
+AI reply. Follow steps top-to-bottom. Legend: `[ ]` todo, `[~]` doing, `[x]` verified done.
 Run from repo root with `venv/bin/python meet_bot/manage.py ...`.
 
 ## Scope guardrails (read once)
-- IN scope: the two functions above, a per-meeting atomic "claim" that extends the existing
-  election mechanism, a small helper to mark the bot's own Participant, config, and tests.
-- OUT of scope (do NOT touch): generating reply text (P13, done), synth/play audio (P14, done),
-  wiring P13+P14+P15 into the live loop (P16, next), and the optional semantic-completeness
-  classifier noted under P15 (explicitly a future enhancement). P15 only produces two booleans.
+- IN scope: ONE new orchestrator that CALLS the existing public functions in order, the tiny
+  glue needed to run it safely on a timer across many turns, one-time self-registration, and
+  wiring it into the existing BotController lifecycle.
+- Do NOT modify internals of P13/P14/P15. Only CALL:
+  `turn_boundary_reached(meeting)`, `claim_turn(meeting, id)`, `build_context(meeting)`,
+  `get_response_provider().generate_reply(ctx)`, `get_tts_provider().synthesize(text)`,
+  `play_wav_into_meeting(injector, wav)`.
+- Do NOT build the filler/backchannel layer or the semantic-completeness classifier (both
+  explicitly future in ALL_TASKS.md). Baseline silence-timer only, exactly as P15 shipped.
 
-## What already exists (found by inspecting the repo — reuse/extend, don't reinvent)
-- Election lives in `meet_bot/bots/bot_controller/bot_controller.py` → `elect_and_create_bot()`
-  + `Meeting.has_active_transcriber()` (heartbeat-based, in `models.py`). It elects a
-  TRANSCRIBER once per meeting; it has NO per-turn "active responder" concept. P15 adds that.
-- **Self-identification does NOT exist yet.** `Participant.is_bot` (models.py) is defined but
-  NOTHING sets it — `TranscriptStore.save_utterance()` always creates participants with the
-  default `is_bot=False`, including the bot's own captioned speech. The bot's own utterances are
-  attributed to a Participant whose `full_name` == the bot's display name (`Bot.name`), because
-  the caption pipeline sets `speaker_id = speaker_name`. So P15 must MARK that participant
-  `is_bot=True` (by display-name match) and then exclude `is_bot=True` rows. That is the
-  "don't react to your own speech" mechanism.
-- `Utterance` fields used here: `timestamp_ms` (epoch ms start), `duration_ms`, `participant`
-  (FK, has `is_bot`), ordered by `timestamp_ms`.
+## What already exists (found by inspecting the repo — hook into it, don't invent a new loop)
+- `meet_bot/bots/bot_controller/bot_controller.py`:
+  - `BotController.run()` — one-time lifecycle: JOINING → start browser → join →
+    `_set_state(JOINED)` → `_start_screen_stream()` → `_start_audio_server()` → then branches to
+    `_transcribe()` (transcriber) or `_listen()` (listener). It has a `finally:` block that
+    already tears things down (`_stop_audio_server`, `_stop_screen_stream`, ...). **This is the
+    one-time "bot has joined" hook** and the teardown hook.
+  - `_transcribe()` / `_listen()` — the recurring per-meeting loops (`while ...:
+    self._heartbeat(); ...; time.sleep(self.poll_seconds)`). `self.poll_seconds` is the existing
+    poll interval to reuse.
+  - `self._audio` (an `AudioInjector`) exists for EVERY bot after `_start_audio_server()`.
+- Self-identification reality (important): `Participant.is_bot` is only useful once set, and it
+  is NOT set anywhere today. The bot's own captioned speech is attributed to a Participant whose
+  `uuid`/`full_name` == the bot's display name (`Bot.name`). See the self-registration note in
+  Phase C for why we must `update_or_create` (not just `mark_bot_participant`) at join.
 
 ## Design (already decided — implement as-is)
-- Bots are interchangeable and re-elected FRESH EVERY TURN (no sticky leader, no name-matching).
-- The turn "marker" is the `timestamp_ms` of the most recent HUMAN utterance — every bot polling
-  the same meeting sees the same value, so they compete for the same marker.
-- `claim_turn` wins via ONE atomic DB statement (`UPDATE ... WHERE active_responder_turn != marker`)
-  on a per-meeting field — NO Python check-then-write, NO in-memory lock. First writer wins;
-  everyone else gets 0 rows updated → `False`. Works on SQLite (dev) and Postgres (prod).
-- New module: `meet_bot/bots/bot_controller/turn_taking.py` (turn-taking is controller-domain
-  logic, next to election).
+- The elected bot's per-turn sequence, in this exact order:
+  1. `turn_boundary_reached(meeting)` → if False, stop this cycle.
+  2. `claim_turn(meeting, this_bot_identity)` → if False, stop this cycle (another bot won).
+  3. `build_context(meeting)` → recent utterances.
+  4. `get_response_provider().generate_reply(context)` → reply text.
+  5. `get_tts_provider().synthesize(reply_text)` → WAV bytes.
+  6. `play_wav_into_meeting(self._audio, wav_bytes)`.
+- Runs on its OWN daemon thread (NOT inside the caption poll loop): an LLM+TTS round trip takes
+  seconds and must not block caption reading. Reuse `self.poll_seconds` as its interval.
+- No per-meeting memory growth: context is always freshly built via `build_context` each turn;
+  the orchestrator holds no growing list.
+- Error handling: if step 4 or 5 raises, log and skip the turn — no retry, never crash the
+  thread. (Note: the turn was already claimed in step 2, so a failed turn is simply silent; the
+  next HUMAN turn is a fresh claim. This is the intended safe behavior — no retry storm.)
+
+New module: `meet_bot/bots/bot_controller/ai_responder.py`.
 
 ---
 
-## Phase A — Config
+## Phase A — The per-turn sequence `run_once` (test-first)
 
-- [x] A1. Document the silence threshold:
-  file: `.env.example`
-```
-# ---- Turn-taking (P15) ----
-# Seconds of silence after the last HUMAN utterance before it counts as a finished turn.
-TURN_SILENCE_SECONDS=2.0
-```
-  Verify: `grep -n "TURN_SILENCE_SECONDS" .env.example`
-
-- [x] A2. Read it in Django (next to the P13/P14 settings):
-  file: `meet_bot/meet_bot/settings.py`
+- [x] A1. Write the failing tests (all mocked — no real API/audio, no DB needed since every DB
+  access is via a mocked function). This covers the three REQUIRED behaviors + error handling:
+  file: `meet_bot/bots/test_ai_responder.py` (new)
 ```python
-# ---- Turn-taking (P15) ----
-TURN_SILENCE_SECONDS = env.float("TURN_SILENCE_SECONDS", default=2.0)
+from unittest import mock
+from django.test import SimpleTestCase
+from bots.bot_controller import ai_responder
+
+
+def _make(**over):
+    return ai_responder.AIResponder(
+        meeting=mock.Mock(), bot_identity="bot_A", bot_display_name="MyBot",
+        audio_injector=mock.Mock(), poll_seconds=1,
+    )
+
+PATCH = "bots.bot_controller.ai_responder."
+
+
+class RunOnceTests(SimpleTestCase):
+    @mock.patch(PATCH + "play_wav_into_meeting")
+    @mock.patch(PATCH + "get_tts_provider")
+    @mock.patch(PATCH + "get_response_provider")
+    @mock.patch(PATCH + "build_context")
+    @mock.patch(PATCH + "claim_turn", return_value=True)
+    @mock.patch(PATCH + "turn_boundary_reached", return_value=True)
+    def test_full_turn_runs_all_steps_in_order(self, boundary, claim, build, get_ai, get_tts, play):
+        build.return_value = [{"speaker": "Alice", "text": "hi"}]
+        get_ai.return_value.generate_reply.return_value = "hello there"
+        get_tts.return_value.synthesize.return_value = b"WAVDATA"
+        # record call order across the mocked functions:
+        mgr = mock.Mock()
+        for name, m in [("boundary", boundary), ("claim", claim), ("build", build), ("play", play)]:
+            mgr.attach_mock(m, name)
+        r = _make()
+        r.run_once()
+        self.assertEqual([c[0] for c in mgr.mock_calls], ["boundary", "claim", "build", "play"])
+        get_ai.return_value.generate_reply.assert_called_once_with(build.return_value)
+        get_tts.return_value.synthesize.assert_called_once_with("hello there")
+        play.assert_called_once_with(r.audio_injector, b"WAVDATA")
+
+    @mock.patch(PATCH + "play_wav_into_meeting")
+    @mock.patch(PATCH + "get_tts_provider")
+    @mock.patch(PATCH + "get_response_provider")
+    @mock.patch(PATCH + "build_context")
+    @mock.patch(PATCH + "claim_turn", return_value=False)      # this bot LOST the claim
+    @mock.patch(PATCH + "turn_boundary_reached", return_value=True)
+    def test_loser_does_nothing_after_claim(self, boundary, claim, build, get_ai, get_tts, play):
+        _make().run_once()
+        build.assert_not_called()
+        get_ai.assert_not_called()
+        get_tts.assert_not_called()
+        play.assert_not_called()
+
+    @mock.patch(PATCH + "play_wav_into_meeting")
+    @mock.patch(PATCH + "claim_turn")
+    @mock.patch(PATCH + "build_context")
+    @mock.patch(PATCH + "turn_boundary_reached", return_value=False)  # no finished turn
+    def test_no_boundary_does_nothing(self, boundary, build, claim, play):
+        _make().run_once()
+        claim.assert_not_called()
+        build.assert_not_called()
+        play.assert_not_called()
+
+    @mock.patch(PATCH + "play_wav_into_meeting")
+    @mock.patch(PATCH + "get_tts_provider")
+    @mock.patch(PATCH + "get_response_provider")
+    @mock.patch(PATCH + "build_context", return_value=[])
+    @mock.patch(PATCH + "claim_turn", return_value=True)
+    @mock.patch(PATCH + "turn_boundary_reached", return_value=True)
+    def test_api_error_is_swallowed_no_crash(self, boundary, claim, build, get_ai, get_tts, play):
+        get_ai.return_value.generate_reply.side_effect = RuntimeError("api down")
+        _make().run_once()          # must NOT raise
+        play.assert_not_called()
 ```
-  Verify: `venv/bin/python meet_bot/manage.py shell -c "from django.conf import settings; print(settings.TURN_SILENCE_SECONDS)"` → prints `2.0`
+  Verify (must FAIL — module doesn't exist): `venv/bin/python meet_bot/manage.py test bots.test_ai_responder.RunOnceTests`
 
-## Phase B — Add the per-meeting "active responder" fields (extends election)
-
-- [x] B1. Add two fields to the `Meeting` model:
-  file: `meet_bot/bots/models.py` (inside `class Meeting`)
+- [x] A2. Implement the orchestrator's core. Import the six functions at MODULE level (so the
+  tests above can patch them by name):
+  file: `meet_bot/bots/bot_controller/ai_responder.py`
 ```python
-    # Per-turn responder election (P15). The "turn marker" is the timestamp_ms of the last
-    # human utterance that has been claimed; `active_responder` is the bot object_id that won.
-    active_responder_turn = models.BigIntegerField(default=0)
-    active_responder = models.CharField(max_length=32, blank=True, default="")
+import logging
+import threading
+
+from bots.bot_controller.turn_taking import turn_boundary_reached, claim_turn
+from bots.ai import get_response_provider
+from bots.ai.context import build_context
+from bots.tts import get_tts_provider
+from bots.tts.playback import play_wav_into_meeting
+
+logger = logging.getLogger(__name__)
+
+
+class AIResponder:
+    """Runs the per-turn AI voice sequence for ONE bot, on its own thread."""
+
+    def __init__(self, meeting, bot_identity, bot_display_name, audio_injector,
+                 poll_seconds: float = 2.0) -> None:
+        self.meeting = meeting
+        self.bot_identity = bot_identity
+        self.bot_display_name = bot_display_name
+        self.audio_injector = audio_injector
+        self.poll_seconds = poll_seconds
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def run_once(self) -> None:
+        if not turn_boundary_reached(self.meeting):
+            return
+        if not claim_turn(self.meeting, self.bot_identity):
+            return
+        try:
+            context = build_context(self.meeting)
+            reply = get_response_provider().generate_reply(context)
+            if not (reply or "").strip():
+                return
+            wav = get_tts_provider().synthesize(reply)
+            play_wav_into_meeting(self.audio_injector, wav)
+        except Exception:
+            # Turn already claimed; just stay silent this turn. Do NOT retry, do NOT crash.
+            logger.exception("AI turn failed for %s; staying silent this turn", self.bot_identity)
 ```
-  Then make the migration:
-  `venv/bin/python meet_bot/manage.py makemigrations bots`
-  Verify: `venv/bin/python meet_bot/manage.py migrate && venv/bin/python meet_bot/manage.py check`
-  (a new migration file appears under `bots/migrations/` and applies cleanly)
+  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_ai_responder.RunOnceTests`
 
-## Phase C — `turn_boundary_reached` (test-first)
+## Phase B — The background thread wrapper (test-first)
 
-- [x] C1. Write the failing tests, INCLUDING the required "ignores the bot's own speech" case:
-  file: `meet_bot/bots/test_turn_taking.py` (new)
-```python
-from django.test import TestCase
-from django.test import override_settings
-from bots.models import Meeting, Participant, Utterance
-from bots.bot_controller.turn_taking import turn_boundary_reached
-
-
-@override_settings(TURN_SILENCE_SECONDS=2.0)
-class TurnBoundaryTests(TestCase):
-    def setUp(self):
-        self.m = Meeting.objects.create(meeting_url="https://meet.google.com/x")
-        self.human = Participant.objects.create(meeting=self.m, uuid="Alice", full_name="Alice")
-        self.bot = Participant.objects.create(meeting=self.m, uuid="MyBot",
-                                              full_name="MyBot", is_bot=True)
-
-    def _utt(self, participant, ts_ms, dur_ms, suid):
-        return Utterance.objects.create(meeting=self.m, participant=participant, text="hi",
-                                        timestamp_ms=ts_ms, duration_ms=dur_ms, source_uuid=suid)
-
-    def test_no_human_utterance_is_not_a_boundary(self):
-        self.assertFalse(turn_boundary_reached(self.m, now_ms=1_000_000))
-
-    def test_recent_human_utterance_is_not_a_boundary(self):
-        self._utt(self.human, ts_ms=1_000_000, dur_ms=0, suid="a-1")  # ended at 1_000_000
-        self.assertFalse(turn_boundary_reached(self.m, now_ms=1_001_000))  # only 1s of silence
-
-    def test_long_silence_is_a_boundary(self):
-        self._utt(self.human, ts_ms=1_000_000, dur_ms=0, suid="a-1")
-        self.assertTrue(turn_boundary_reached(self.m, now_ms=1_005_000))   # 5s of silence
-
-    def test_ignores_the_bots_own_recent_speech(self):
-        self._utt(self.human, ts_ms=1_000_000, dur_ms=0, suid="a-1")      # human, long ago
-        self._utt(self.bot, ts_ms=1_004_900, dur_ms=0, suid="b-1")        # BOT spoke 0.1s ago
-        # The bot's own speech must NOT reset the silence clock:
-        self.assertTrue(turn_boundary_reached(self.m, now_ms=1_005_000))
-```
-  Verify (must FAIL — module doesn't exist): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.TurnBoundaryTests`
-
-- [x] C2. Implement the read-only helper + boundary check:
-  file: `meet_bot/bots/bot_controller/turn_taking.py`
+- [x] B1. Write a smoke test that the loop calls `run_once` and that one bad cycle never kills
+  the thread:
+  file: `meet_bot/bots/test_ai_responder.py` (add a class)
 ```python
 import time
-from django.conf import settings
-from bots.models import Meeting, Utterance
+from unittest import mock
+from django.test import SimpleTestCase
+from bots.bot_controller import ai_responder
 
 
-def _last_human_utterance(meeting: Meeting) -> Utterance | None:
-    """Most recent utterance NOT produced by a bot (is_bot=False)."""
-    return (
-        meeting.utterances.filter(participant__is_bot=False)
-        .order_by("-timestamp_ms")
-        .first()
-    )
-
-
-def turn_boundary_reached(meeting: Meeting, now_ms: int | None = None) -> bool:
-    """True if TURN_SILENCE_SECONDS has passed since the last HUMAN utterance ended."""
-    last = _last_human_utterance(meeting)
-    if last is None:
-        return False
-    if now_ms is None:
-        now_ms = int(time.time() * 1000)
-    ended_ms = last.timestamp_ms + (last.duration_ms or 0)
-    return (now_ms - ended_ms) >= settings.TURN_SILENCE_SECONDS * 1000
+class ResponderThreadTests(SimpleTestCase):
+    def test_loop_keeps_running_after_an_exception_and_stops_cleanly(self):
+        r = ai_responder.AIResponder(meeting=mock.Mock(), bot_identity="b", bot_display_name="B",
+                                     audio_injector=mock.Mock(), poll_seconds=0.01)
+        calls = []
+        def flaky():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("boom")   # first cycle explodes...
+        r.run_once = flaky
+        r.start()
+        time.sleep(0.1)                      # ...loop must survive and keep calling
+        r.stop()
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertFalse(r._thread.is_alive())
 ```
-  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.TurnBoundaryTests`
+  Verify (must FAIL): `venv/bin/python meet_bot/manage.py test bots.test_ai_responder.ResponderThreadTests`
 
-## Phase D — `claim_turn` (test-first) — the atomicity guard (most important)
-
-- [x] D1. Write the failing tests. The FIRST is the critical one (two bots, same turn, only one
-  wins). It proves atomicity by exercising the REAL conditional UPDATE against a real DB row —
-  there is no Python check-then-write to mock, so first=True/second=False on the SAME marker can
-  only come from the `WHERE active_responder_turn != marker` clause itself:
-  file: `meet_bot/bots/test_turn_taking.py` (add a class)
+- [x] B2. Implement `start` / `stop` / the guarded loop on `AIResponder`:
+  file: `meet_bot/bots/bot_controller/ai_responder.py` (add methods to the class)
 ```python
-from bots.bot_controller.turn_taking import claim_turn
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
 
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.run_once()
+            except Exception:                # defensive: the thread must never die
+                logger.exception("AI responder cycle crashed for %s", self.bot_identity)
+            self._stop.wait(self.poll_seconds)
 
-class ClaimTurnTests(TestCase):
-    def setUp(self):
-        self.m = Meeting.objects.create(meeting_url="https://meet.google.com/y")
-        self.human = Participant.objects.create(meeting=self.m, uuid="Alice", full_name="Alice")
-
-    def _human_spoke_at(self, ts_ms, suid):
-        Utterance.objects.create(meeting=self.m, participant=self.human, text="hi",
-                                 timestamp_ms=ts_ms, duration_ms=0, source_uuid=suid)
-
-    def test_only_one_bot_wins_the_same_turn(self):
-        self._human_spoke_at(1_000_000, "a-1")
-        self.assertTrue(claim_turn(self.m, "bot_AAA"))    # first caller wins
-        self.assertFalse(claim_turn(self.m, "bot_BBB"))   # same turn -> everyone else loses
-        self.m.refresh_from_db()
-        self.assertEqual(self.m.active_responder, "bot_AAA")
-
-    def test_a_new_human_turn_allows_a_new_claim(self):
-        self._human_spoke_at(1_000_000, "a-1")
-        self.assertTrue(claim_turn(self.m, "bot_AAA"))
-        self._human_spoke_at(1_009_000, "a-2")            # a NEW human utterance = new turn
-        self.assertTrue(claim_turn(self.m, "bot_BBB"))    # fresh election every turn
-
-    def test_cannot_claim_when_no_human_has_spoken(self):
-        self.assertFalse(claim_turn(self.m, "bot_AAA"))
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
 ```
-  Verify (must FAIL): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.ClaimTurnTests`
+  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_ai_responder.ResponderThreadTests`
 
-- [x] D2. Implement the atomic claim (one UPDATE statement; no in-memory logic):
-  file: `meet_bot/bots/bot_controller/turn_taking.py` (add to the same module)
+## Phase C — One-time self-registration (test-first)
+
+- [x] C1. Write the failing test that the bot's own Participant is created AND flagged
+  `is_bot=True` in one call (so its later speech is excluded from turn detection from the start):
+  file: `meet_bot/bots/test_ai_responder.py` (add a class)
 ```python
-def claim_turn(meeting: Meeting, bot_identity: str) -> bool:
-    """Atomically claim the right to respond to the CURRENT turn. True only for the winner.
-
-    The current turn is identified by the last human utterance's timestamp_ms. The claim is a
-    single `UPDATE meeting SET active_responder_turn=marker WHERE active_responder_turn != marker`
-    — the database, not Python, decides the single winner, so this is safe under concurrent
-    calls from many bot processes.
-    """
-    last = _last_human_utterance(meeting)
-    if last is None:
-        return False                      # no human turn to respond to yet
-    turn_marker = last.timestamp_ms
-    claimed = (
-        Meeting.objects.filter(pk=meeting.pk)
-        .exclude(active_responder_turn=turn_marker)
-        .update(active_responder_turn=turn_marker, active_responder=bot_identity)
-    )
-    return claimed == 1
-```
-  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.ClaimTurnTests`
-
-- [x] D3. (Stronger, optional) Add a real-concurrency test with threads. On SQLite this may
-  serialize (WAL + busy-timeout are set in `bots/apps.py`); it is most meaningful against
-  Postgres, but even serialized it must never produce two winners:
-  file: `meet_bot/bots/test_turn_taking.py` (add a class)
-```python
-import threading
-from django.test import TransactionTestCase
-from bots.models import Meeting, Participant, Utterance
-from bots.bot_controller.turn_taking import claim_turn
+from django.test import TestCase
+from bots.models import Meeting, Participant
+from bots.bot_controller.ai_responder import register_self_participant
 
 
-class ClaimTurnConcurrencyTests(TransactionTestCase):
-    def test_five_bots_one_winner(self):
-        m = Meeting.objects.create(meeting_url="https://meet.google.com/z")
-        p = Participant.objects.create(meeting=m, uuid="Alice", full_name="Alice")
-        Utterance.objects.create(meeting=m, participant=p, text="hi",
-                                 timestamp_ms=1_000_000, duration_ms=0, source_uuid="a-1")
-        results, lock = [], threading.Lock()
+class RegisterSelfTests(TestCase):
+    def test_creates_and_flags_bot_participant(self):
+        m = Meeting.objects.create(meeting_url="https://meet.google.com/x")
+        register_self_participant(m, "MyBot")
+        p = Participant.objects.get(meeting=m, uuid="MyBot")
+        self.assertTrue(p.is_bot)
 
-        def worker(name):
-            from django.db import connection
-            won = claim_turn(m, name)
-            connection.close()
-            with lock:
-                results.append(won)
-
-        threads = [threading.Thread(target=worker, args=(f"bot_{i}",)) for i in range(5)]
-        for t in threads: t.start()
-        for t in threads: t.join()
-        self.assertEqual(results.count(True), 1)   # exactly ONE winner
-```
-  Verify: `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.ClaimTurnConcurrencyTests`
-  (If SQLite raises "database is locked", note it and rely on D1 as the correctness proof; the
-  single-statement UPDATE is the actual guarantee. Re-run against Postgres if available.)
-
-## Phase E — Mark the bot's own Participant (the self-identification the repo lacks)
-
-- [x] E1. Write the failing test that a bot's participant can be flagged, and is then excluded
-  from the silence calc:
-  file: `meet_bot/bots/test_turn_taking.py` (add a class)
-```python
-from bots.bot_controller.turn_taking import mark_bot_participant, turn_boundary_reached
-
-
-class MarkBotParticipantTests(TestCase):
-    def test_marks_participant_matching_the_bot_display_name(self):
-        m = Meeting.objects.create(meeting_url="https://meet.google.com/w")
+    def test_flags_an_already_existing_participant(self):
+        m = Meeting.objects.create(meeting_url="https://meet.google.com/x")
         Participant.objects.create(meeting=m, uuid="MyBot", full_name="MyBot")  # is_bot False
-        count = mark_bot_participant(m, "MyBot")
-        self.assertEqual(count, 1)
+        register_self_participant(m, "MyBot")
         self.assertTrue(Participant.objects.get(meeting=m, uuid="MyBot").is_bot)
 ```
-  Verify (must FAIL): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.MarkBotParticipantTests`
+  Verify (must FAIL): `venv/bin/python meet_bot/manage.py test bots.test_ai_responder.RegisterSelfTests`
 
-- [x] E2. Implement it (display-name match — this is how the bot's own speech is recognised):
-  file: `meet_bot/bots/bot_controller/turn_taking.py` (add to the same module)
+- [x] C2. Implement it. It uses `update_or_create` because at join time the bot's Participant
+  usually does NOT exist yet (it only appears once the bot's speech is first captioned) — so a
+  plain `mark_bot_participant` UPDATE would flag nothing. `uuid` matches the caption pipeline's
+  convention (`uuid == speaker_name == Bot.name`):
+  file: `meet_bot/bots/bot_controller/ai_responder.py` (add a module-level function)
 ```python
 from bots.models import Participant
 
 
-def mark_bot_participant(meeting: Meeting, display_name: str) -> int:
-    """Flag the Participant(s) whose name matches the bot's display name as is_bot=True.
+def register_self_participant(meeting, bot_display_name: str) -> None:
+    """Ensure the bot's OWN Participant exists and is flagged is_bot=True, once, at join.
 
-    Google Meet attributes the bot's own captions to a participant named exactly `display_name`
-    (the bot's `Bot.name`). Marking it lets turn_boundary_reached ignore the bot's own speech.
-    NOTE: relies on Meet showing the bot under that exact name; if Meet renames it, adjust here.
+    This is what makes turn_boundary_reached ignore the bot's own captioned speech from the
+    very first reply (prevents the bot answering itself). Relies on Google Meet attributing the
+    bot's captions to `bot_display_name`; if Meet renames it, adjust here.
     """
-    return Participant.objects.filter(
-        meeting=meeting, full_name=display_name, is_bot=False
-    ).update(is_bot=True)
+    Participant.objects.update_or_create(
+        meeting=meeting, uuid=bot_display_name,
+        defaults={"full_name": bot_display_name, "is_bot": True},
+    )
 ```
-  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.MarkBotParticipantTests`
-  (Calling this during the live transcription loop is P16's job — P15 only provides it.)
+  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_ai_responder.RegisterSelfTests`
 
-## Phase F — Full offline verification (all real DB, no meeting)
+## Phase D — Wire it into BotController lifecycle
 
-- [x] F1. Whole suite + system check green:
+- [x] D1. In `BotController.run()`, right AFTER `self._start_audio_server()` (so `self._audio`
+  exists) and BEFORE the `if self.bot.role == ...` branch, register self once and start the
+  responder thread:
+  file: `meet_bot/bots/bot_controller/bot_controller.py`
+```python
+from bots.bot_controller.ai_responder import AIResponder, register_self_participant
+# ...
+            self._start_audio_server()
+            # --- P16: start the AI voice loop (its own thread; every bot competes, claim_turn
+            # picks the single responder each turn). Register self so we ignore our own speech.
+            register_self_participant(self.meeting, self.bot.name)
+            self._ai_responder = AIResponder(
+                meeting=self.meeting, bot_identity=self.bot.object_id,
+                bot_display_name=self.bot.name, audio_injector=self._audio,
+                poll_seconds=self.poll_seconds,
+            )
+            self._ai_responder.start()
+```
+  Also initialise `self._ai_responder = None` in `__init__` (next to `self._audio`).
+- [x] D2. In `BotController.run()`'s existing `finally:` block, stop the responder first:
+  file: `meet_bot/bots/bot_controller/bot_controller.py`
+```python
+        finally:
+            if getattr(self, "_ai_responder", None) is not None:
+                self._ai_responder.stop()
+            self._stop_audio_server()
+            self._stop_screen_stream()
+            # ... (leave the rest of the finally block unchanged)
+```
+  Verify (existing controller tests still pass; nothing regressed):
+  `venv/bin/python meet_bot/manage.py test bots.test_bot_controller && venv/bin/python meet_bot/manage.py check`
+
+## Phase E — Full offline verification (all mocked, CI-safe)
+
+- [x] E1. Whole suite + system check green — no real API, no real audio, no real meeting:
   Verify: `venv/bin/python meet_bot/manage.py test bots && venv/bin/python meet_bot/manage.py check`
 
-## Phase G — LIVE check: two real bots, one real meeting
+## Phase F — LIVE milestone: one bot, one meeting, a real spoken conversation
 
-This proves the two acceptance behaviours against reality. Nothing here generates replies or
-audio (that is P16) — you are only observing the two booleans / the DB.
+This is the Phase-D milestone: the full loop working on its own, with NO manual shell commands.
 
-- [x] G1. Start TWO bots in the SAME test meeting (`POST /api/bots/join/` twice) and admit both.
-  Have a human speak one full sentence, then STOP talking. In a shell, watch the claim outcome:
-  `venv/bin/python meet_bot/manage.py shell`
-```python
-from bots.models import Meeting
-from bots.bot_controller.turn_taking import turn_boundary_reached, claim_turn
-m = Meeting.objects.filter(meeting_url__contains="<your-code>").latest("created_at")
-print("boundary?", turn_boundary_reached(m))
-print("botA claim:", claim_turn(m, "bot_A"))
-print("botB claim:", claim_turn(m, "bot_B"))   # same turn -> must be False
-```
-  Verify: after the human stops for > `TURN_SILENCE_SECONDS`, `boundary?` is True, and exactly
-  ONE of the two claims is True (the other False). Check `m.refresh_from_db(); m.active_responder`
-  shows the winner. Repeat after a new human sentence → a fresh single winner.
-- [x] G2. Confirm a natural MID-sentence pause does NOT prematurely return True: while the human
-  is still speaking (short pauses between words/clauses, each shorter than
-  `TURN_SILENCE_SECONDS`), `turn_boundary_reached(m)` should stay False; it flips True only after
-  a real full stop. (If short pauses trip it, raise `TURN_SILENCE_SECONDS` in `.env`; the
-  smarter semantic-completeness classifier is explicitly out of scope for P15.)
-- [x] G3. When F1 is green and G1/G2 behave as above, P15's acceptance is met. Leave marking
-  P15 done to your normal workflow.md close-out.
+- [x] F1. Make sure real keys are set in `.env` (`GEMINI_API_KEY`), providers/voice as desired,
+  and a sane `TURN_SILENCE_SECONDS` (P15). Rebuild if running in Docker:
+  `docker compose up -d --build app`
+- [x] F2. Start ONE bot in a real test meeting via `POST /api/bots/join/` (as usual) and admit
+  it. Speak one full sentence to it, then stop talking.
+  Verify (BY EAR, unprompted, no shell): after ~`TURN_SILENCE_SECONDS` of silence, you HEAR an
+  AI-generated spoken reply in the meeting. Speak again → you get another reply. This proves the
+  whole chain (turn detection → single-bot claim → reply text → TTS → playback) runs on its own.
+- [x] F3. Confirm the bot does NOT answer its own reply (no runaway self-conversation): after it
+  speaks, it should stay quiet until a HUMAN speaks again. If it DOES answer itself, the
+  self-registration (Phase C) or the `is_bot` exclusion is the place to look — check
+  `Participant` rows for the meeting: the bot's own name row must have `is_bot=1`
+  (`sqlite3 meet_bot/db.sqlite3 "SELECT uuid, is_bot FROM bots_participant WHERE meeting_id=<id>;"`).
+- [x] F4. When E1 is green and F2/F3 behave, P16's acceptance is met — the voice loop is closed.
+  Leave marking P16 done to your normal workflow.md close-out.
+
+---
+
+## One deviation you should know about (flagged, not hidden)
+The design said "call `mark_bot_participant(meeting, bot_display_name)` once at join." I used
+`register_self_participant` (an `update_or_create`) INSTEAD at that hook, because
+`mark_bot_participant` only UPDATEs existing rows and the bot's Participant does not exist yet at
+join — so calling it there would flag nothing and the bot would answer its own first reply. This
+still calls it exactly once at join and uses only ORM glue (no change to P15's code). If you'd
+rather literally call `mark_bot_participant`, you'd instead have to call it every cycle until it
+succeeds (worse), so the one-time `update_or_create` is the correct minimal fix.

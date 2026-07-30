@@ -99,7 +99,8 @@ class BotControllerTests(TestCase):
         listener = elect_and_create_bot("https://meet.google.com/xyz", "Listener")
         fake = FakeAdapter(in_meeting_polls=1)
         controller = BotController(
-            listener.id, adapter_factory=lambda: fake, poll_seconds=0.0, max_seconds=5
+            listener.id, adapter_factory=lambda: fake, poll_seconds=0.0, max_seconds=5,
+            enable_media=False,
         )
         controller.run()
 

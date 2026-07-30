@@ -15,6 +15,8 @@ import os
 from bots.live.screen_streamer import ScreenStreamer, find_free_ports
 from bots.live.audio_inject import AudioInjector
 
+from bots.bot_controller.ai_responder import AIResponder, register_self_participant
+
 logger = logging.getLogger(__name__)
 
 
@@ -63,6 +65,7 @@ class BotController:
         self._streamer : ScreenStreamer | None = None
         self._audio : AudioInjector | None = None
         self.enable_media = enable_media
+        self._ai_responder = None
 
     def _default_adapter(self):
         return GoogleMeetAdapter(self.meeting.meeting_url, self.bot.name)
@@ -85,6 +88,20 @@ class BotController:
 
             self._start_screen_stream(adapter)   # begin live screen view
             self._start_audio_server()           # NEW: start browser-mic -> meeting server
+            
+            # --- P16: start the AI voice loop (its own thread; every bot competes, claim_turn
+            # picks the single responder each turn). Register self so we ignore our own speech.
+            # Only when media is enabled AND we actually have an audio path to speak through —
+            # otherwise the bot can't talk anyway, and we must not spin a DB-polling thread
+            # (e.g. in unit tests with enable_media=False, which would lock the test SQLite DB).
+            if self.enable_media and self._audio is not None:
+                register_self_participant(self.meeting, self.bot.name)
+                self._ai_responder = AIResponder(
+                    meeting=self.meeting, bot_identity=self.bot.object_id,
+                    bot_display_name=self.bot.name, audio_injector=self._audio,
+                    poll_seconds=self.poll_seconds,
+                )
+                self._ai_responder.start()
 
             if self.bot.role == Bot.Role.TRANSCRIBER:
                 self._transcribe(adapter)
@@ -96,6 +113,8 @@ class BotController:
             self._set_state(Bot.State.FAILED)
             raise
         finally:
+            if getattr(self, "_ai_responder", None) is not None:
+                self._ai_responder.stop()
             self._stop_audio_server()
             self._stop_screen_stream()           # stop live screen view
             self._save_final_captions()

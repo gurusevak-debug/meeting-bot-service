@@ -15,7 +15,7 @@ into `task.md` as small subtasks, implement test-first, verify, then mark it don
   path (Phases A–C) comes first; scale-out (Phase E) comes when needed.
 - Note on IDs: task IDs (`Pxx`) are stable labels, not an ordering — after the Phase D "AI
   Response & Voice Loop" phase was inserted, ID numbers no longer run strictly top-to-bottom
-  (e.g. Phase D holds P13–P17 while Phase E holds P7–P9). Follow **phase order + `Depends on`**,
+  (e.g. Phase D holds P13–P19 while Phase E holds P7–P9). Follow **phase order + `Depends on`**,
   not the numeric ID.
 
 ---
@@ -225,13 +225,93 @@ critical path.
 - Do: wire it together — P15 decides a response window is open, P13 is invoked with recent
   `Utterance` context, its streamed output is collected, handed to P14 (TTS), and played into
   the meeting. Maintain per-meeting conversation context/state across turns.
+  - OPTIONAL (config-toggleable, off by default for v1): a latency-filler/backchannel layer.
+    While waiting on P13's fully-collected reply, if a configurable timeout elapses (start
+    around 1–1.5s), play one of a small set of PRE-WRITTEN, PRE-SYNTHESIZED filler phrases
+    ("let me think about that", "good question, one sec") through the existing talk-in audio
+    path — do NOT generate filler live via a model call, since that reintroduces the same
+    latency risk it's meant to mask. Filler audio must fully finish before the real reply
+    starts playing (single virtual-mic path — no overlapping audio).
 - Acceptance: a spoken sentence in the meeting results in an audible AI reply spoken back,
   end-to-end, on a single dev/staging setup, with correct turn-taking behavior (no
   self-triggering, no multi-bot overlap); tested with mocked AI/TTS and a scripted turn-taking
   scenario.
 - Depends on: P13, P14, P15
 
-### [ ] P17 — Fallback STT provider (Deepgram/Whisper) — optional, off the critical path
+### [ ] P17 — Talk-permission gate (opt-in speaking; transcript-only by default)
+- Why: every bot from `POST /api/bots/join/` currently starts the full AI voice loop
+  unconditionally — `BotController.run()` starts `AIResponder` whenever media is enabled, so a
+  freshly-created bot can always speak. There is no way to create a transcript-only bot, and
+  speaking is on-by-default for any caller. We need speaking to be an explicit, per-bot opt-in
+  decided at creation time, with transcript-only as the secure default.
+- Do:
+  - Add `can_speak = models.BooleanField(default=False)` to `Bot` (`meet_bot/bots/models.py`),
+    following the same pattern `role` was added; `makemigrations bots` + `migrate`.
+  - Add `can_speak` (`BooleanField(required=False, default=False)`) to `JoinRequestSerializer`
+    (`meet_bot/bots/serializers.py`).
+  - Thread it onto the Bot row: extend `elect_and_create_bot(meeting_url, name, can_speak=False)`
+    in `bots/bot_controller/bot_controller.py` to set it on `Bot.objects.create(...)`; pass
+    `data["can_speak"]` from the `join` view (`meet_bot/bots/views.py`). It is stored on the Bot,
+    so `run_bot` / `BotController` read `self.bot.can_speak` — no new CLI argument needed.
+  - Gate the voice loop in `BotController.run()`: change the existing
+    `if self.enable_media and self._audio is not None:` guard (around `register_self_participant`
+    + `AIResponder(...).start()`) to also require `self.bot.can_speak`. A transcript-only bot
+    never starts `AIResponder` and never calls `register_self_participant`.
+  - (Optional) add `can_speak` to `BotSerializer` fields so the API response reflects the mode.
+- Acceptance: a join request omitting `can_speak` (or `can_speak=false`) creates a
+  transcript-only bot — `AIResponder` never starts and only `Utterance` rows are produced
+  (test: `BotController.run()` with `can_speak=False` does not start the responder / does not
+  call `register_self_participant`); a request with `can_speak=true` behaves exactly like P16
+  (speaks). Existing/naive callers therefore no longer get a talking bot for free. Tests cover
+  both paths; migration created; `manage.py check` clean.
+- Depends on: P16
+
+### [ ] P18 — System prompt + proactive opening (why the bot is there / how it behaves)
+- Why: a conversational bot needs to know WHY it is in the meeting and HOW to behave, and — when
+  told — should open the meeting itself instead of waiting for a human. The instruction must
+  reach the AI provider on EVERY turn (not just first use), and the opening must fire exactly
+  once without racing the normal P15/P16 turn loop.
+- Do:
+  - Add `system_prompt = models.TextField(blank=True, default="")` to `Bot` and
+    `opening_done = models.BooleanField(default=False)` to `Meeting`
+    (`meet_bot/bots/models.py`); `makemigrations bots` + `migrate`. `opening_done` is the
+    one-time atomic claim for the proactive opening (mirrors P15's `active_responder_turn`
+    atomic-UPDATE arbitration).
+  - Serializer (`serializers.py`): add `system_prompt`
+    (`CharField(required=False, allow_blank=True, default="", max_length=2000)`) to
+    `JoinRequestSerializer`, plus a cross-field `validate()` that raises `ValidationError` if
+    `system_prompt` is non-empty while `can_speak` is False (a transcript-only bot cannot use a
+    prompt). Thread it onto the Bot row via `elect_and_create_bot` + the `join` view, same as
+    `can_speak` in P18.
+  - Thread the prompt into EVERY turn WITHOUT changing the P13 abstraction: in
+    `AIResponder.run_once` (`bots/bot_controller/ai_responder.py`), after
+    `context = build_context(self.meeting)`, prepend a system entry when set —
+    `context = [{"speaker": "system", "text": self.system_prompt}] + context`. `generate_reply`
+    still receives a `list[dict]`; the provider's prompt formatting renders the system line as
+    part of context. Pass `system_prompt` into `AIResponder` from `BotController`
+    (`self.bot.system_prompt`).
+  - Proactive opening (once, no race): add a one-time opening step in `AIResponder` that runs
+    right after `start()`, guarded by an ATOMIC claim on `Meeting.opening_done`
+    (`Meeting.objects.filter(pk=meeting.pk, opening_done=False).update(opening_done=True)`
+    returns 1 for exactly one winner — so with multiple conversational bots only ONE opens). It
+    runs ONLY if `self.system_prompt` is set AND the bot won that claim; it BYPASSES
+    `turn_boundary_reached`/`claim_turn` (there is no human turn yet), builds context from just
+    the system prompt (empty transcript), then `generate_reply → synthesize →
+    play_wav_into_meeting`. Because it uses the separate `opening_done` claim (not the per-turn
+    `active_responder_turn`), it cannot double-fire with the normal loop; and the bot's own
+    opening speech is already excluded from turn detection because `register_self_participant`
+    (P16/P18) ran first.
+  - No-`system_prompt` case: unchanged from P16 — the bot waits passively for a turn boundary.
+- Acceptance: a conversational bot WITH `system_prompt` speaks an unprompted opening exactly
+  once right after joining (test: even with two conversational bots in one meeting, only one
+  opens — the `opening_done` claim is atomic), and every later reply's context includes the
+  system entry (test with a mocked provider asserting the system line is present); a
+  conversational bot WITHOUT `system_prompt` behaves exactly like P16 (no opening); sending
+  `system_prompt` with `can_speak=false` → 400; `system_prompt` longer than 2000 chars → 400.
+  Migrations created; `manage.py check` clean.
+- Depends on: P18
+
+### [ ] P19 — Fallback STT provider (Deepgram/Whisper) — optional, off the critical path
 - Why: capture speech when Google Meet's own live captions are disabled/unavailable for a
   meeting. Explicitly OPTIONAL and NON-blocking for P13–P16, which read from `Utterance`
   regardless of what produced the rows.
