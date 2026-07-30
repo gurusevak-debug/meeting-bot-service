@@ -188,7 +188,7 @@ critical path.
   a mocked provider.
 - Depends on: P6.6
 
-### [~] P14 — TTS provider abstraction + playback into the meeting
+### [x] P14 — TTS provider abstraction + playback into the meeting
 - Why: the collected reply text must become audible speech in the meeting, and the TTS vendor
   must be swappable like the AI provider.
 - Do: convert the AI's collected reply text into audio and play it through the bot's existing
@@ -198,7 +198,7 @@ critical path.
   existing talk-in path; provider swappable via config; tested with a mocked TTS backend.
 - Depends on: —
 
-### [ ] P15 — Speak / turn-taking decision logic
+### [~] P15 — Speak / turn-taking decision logic
 - Why: deciding WHEN, and whether THIS bot specifically, should respond is not "reply after any
   silence" — it needs a real turn boundary, must ignore the bot's own speech, and must arbitrate
   when multiple bots share a meeting.

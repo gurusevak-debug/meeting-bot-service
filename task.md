@@ -1,334 +1,314 @@
-# task.md — P14: TTS provider abstraction + playback into the meeting
+# task.md — P15: Speak / turn-taking decision logic
 
-Expands **P14** in `ALL_TASKS.md`. Turn ONE reply string into audio and make it audible in the
-meeting, reusing the existing talk-in audio route. Mirrors the P13 `bots/ai/` structure exactly.
+Expands **P15** in `ALL_TASKS.md`. Produce TWO yes/no answers, nothing more:
+1. `turn_boundary_reached(meeting) -> bool` — has enough silence passed since the last HUMAN
+   utterance to call it a finished turn?
+2. `claim_turn(meeting, bot_identity) -> bool` — is THIS bot instance the one allowed to respond?
 Follow steps top-to-bottom. Legend: `[ ]` todo, `[~]` doing, `[x]` verified done.
-Run everything from the repo root with `venv/bin/python meet_bot/manage.py ...`.
+Run from repo root with `venv/bin/python meet_bot/manage.py ...`.
 
 ## Scope guardrails (read once)
-- IN scope: a `TTSProvider` abstraction, one Gemini TTS backend (text → WAV bytes), env-based
-  provider selection, and ONE small function that plays WAV bytes into the meeting through the
-  EXISTING talk-in sink. Plus mocked tests.
-- OUT of scope (separate tasks — do NOT touch here): generating the reply text (P13, already
-  done — this task just consumes a plain string), WHEN to speak / turn-taking (P15), wiring
-  synth+playback into the live loop / conversation state (P16 orchestration), multi-bot
-  arbitration, filler/backchannel. This task only answers: "given one reply string, make it
-  audible in the meeting."
+- IN scope: the two functions above, a per-meeting atomic "claim" that extends the existing
+  election mechanism, a small helper to mark the bot's own Participant, config, and tests.
+- OUT of scope (do NOT touch): generating reply text (P13, done), synth/play audio (P14, done),
+  wiring P13+P14+P15 into the live loop (P16, next), and the optional semantic-completeness
+  classifier noted under P15 (explicitly a future enhancement). P15 only produces two booleans.
 
-## What already exists that we REUSE (do not reimplement)
-- `meet_bot/bots/live/audio_inject.py` → class `AudioInjector`. It creates a PulseAudio
-  null-sink named `self.sink_name` (e.g. `vmic_<bot_object_id>`) and, for manual talk-in, runs
-  `pacat --playback --device=<sink_name> ...` to play audio INTO that sink. Chrome captures that
-  sink (via its monitor/remap source), so **audio played into `sink_name` is what the meeting
-  hears.** At runtime the live `AudioInjector` is held on the controller as
-  `BotController._audio` (see `bots/bot_controller/bot_controller.py`, `_start_virtual_mic`).
-- P14's playback = play our WAV into that SAME `sink_name`. We do NOT modify `AudioInjector`.
-- `bots/ai/` (P13): `base.py` (ABC), `gemini.py` (backend), `__init__.py` (registry +
-  `get_response_provider`). P14 mirrors this shape under `meet_bot/bots/tts/`.
+## What already exists (found by inspecting the repo — reuse/extend, don't reinvent)
+- Election lives in `meet_bot/bots/bot_controller/bot_controller.py` → `elect_and_create_bot()`
+  + `Meeting.has_active_transcriber()` (heartbeat-based, in `models.py`). It elects a
+  TRANSCRIBER once per meeting; it has NO per-turn "active responder" concept. P15 adds that.
+- **Self-identification does NOT exist yet.** `Participant.is_bot` (models.py) is defined but
+  NOTHING sets it — `TranscriptStore.save_utterance()` always creates participants with the
+  default `is_bot=False`, including the bot's own captioned speech. The bot's own utterances are
+  attributed to a Participant whose `full_name` == the bot's display name (`Bot.name`), because
+  the caption pipeline sets `speaker_id = speaker_name`. So P15 must MARK that participant
+  `is_bot=True` (by display-name match) and then exclude `is_bot=True` rows. That is the
+  "don't react to your own speech" mechanism.
+- `Utterance` fields used here: `timestamp_ms` (epoch ms start), `duration_ms`, `participant`
+  (FK, has `is_bot`), ordered by `timestamp_ms`.
 
 ## Design (already decided — implement as-is)
-- `TTSProvider` ABC with ONE method `synthesize(text: str) -> bytes` returning complete WAV
-  bytes. No stream/collector layer (caller already has the full text).
-- First backend: Gemini TTS via the SAME `google-genai` SDK + `GEMINI_API_KEY` from P13 — NO
-  new dependency. Model from new env `GEMINI_TTS_MODEL` (default `gemini-3.1-flash-tts-preview`,
-  a preview model — only hardcode it in that one default). Voice from env `GEMINI_TTS_VOICE`
-  (default `Kore`).
-- GOTCHA: Gemini TTS returns RAW PCM (16-bit, mono, 24 kHz), not a playable file. The backend
-  MUST wrap that PCM in a WAV header (stdlib `wave`) before returning, or audio is silent/garbled.
-- Provider selection via env `TTS_PROVIDER` (default `"gemini"`), same registry+factory shape as
-  `bots/ai/__init__.py`.
-
-New package (mirrors `bots/ai/`): `meet_bot/bots/tts/`.
+- Bots are interchangeable and re-elected FRESH EVERY TURN (no sticky leader, no name-matching).
+- The turn "marker" is the `timestamp_ms` of the most recent HUMAN utterance — every bot polling
+  the same meeting sees the same value, so they compete for the same marker.
+- `claim_turn` wins via ONE atomic DB statement (`UPDATE ... WHERE active_responder_turn != marker`)
+  on a per-meeting field — NO Python check-then-write, NO in-memory lock. First writer wins;
+  everyone else gets 0 rows updated → `False`. Works on SQLite (dev) and Postgres (prod).
+- New module: `meet_bot/bots/bot_controller/turn_taking.py` (turn-taking is controller-domain
+  logic, next to election).
 
 ---
 
-## Phase A — Config (no new dependency)
+## Phase A — Config
 
-- [x] A1. Document the new settings:
+- [~] A1. Document the silence threshold:
   file: `.env.example`
 ```
-# ---- TTS (P14) ----
-# Which TTS backend turns reply text into speech. Only "gemini" exists for now.
-TTS_PROVIDER=gemini
-# Gemini TTS model (PREVIEW — may change; do not hardcode elsewhere).
-GEMINI_TTS_MODEL=gemini-3.1-flash-tts-preview
-# Prebuilt Gemini voice name.
-GEMINI_TTS_VOICE=Kore
-# (GEMINI_API_KEY is already defined in the P13 section above and is reused here.)
+# ---- Turn-taking (P15) ----
+# Seconds of silence after the last HUMAN utterance before it counts as a finished turn.
+TURN_SILENCE_SECONDS=2.0
 ```
-  Verify: `grep -n "TTS_PROVIDER\|GEMINI_TTS_" .env.example`
+  Verify: `grep -n "TURN_SILENCE_SECONDS" .env.example`
 
-- [~] A2. Read them in Django, next to the P13 AI settings:
+- [ ] A2. Read it in Django (next to the P13/P14 settings):
   file: `meet_bot/meet_bot/settings.py`
 ```python
-# ---- TTS provider (P14) ----
-TTS_PROVIDER = env("TTS_PROVIDER", default="gemini")
-GEMINI_TTS_MODEL = env("GEMINI_TTS_MODEL", default="gemini-3.1-flash-tts-preview")
-GEMINI_TTS_VOICE = env("GEMINI_TTS_VOICE", default="Kore")
+# ---- Turn-taking (P15) ----
+TURN_SILENCE_SECONDS = env.float("TURN_SILENCE_SECONDS", default=2.0)
 ```
-  Verify: `venv/bin/python meet_bot/manage.py shell -c "from django.conf import settings; print(settings.TTS_PROVIDER, settings.GEMINI_TTS_MODEL, settings.GEMINI_TTS_VOICE)"`
-  → prints `gemini gemini-3.1-flash-tts-preview Kore`
+  Verify: `venv/bin/python meet_bot/manage.py shell -c "from django.conf import settings; print(settings.TURN_SILENCE_SECONDS)"` → prints `2.0`
 
-- [ ] A3. Confirm the SDK is already installed from P13 (NO new dependency to add):
-  Verify: `venv/bin/python -c "from google import genai; print('ok')"` → prints `ok`
+## Phase B — Add the per-meeting "active responder" fields (extends election)
 
-## Phase B — Base class + WAV helper (test-first)
-
-- [ ] B1. Write the failing test for the PCM→WAV wrapping helper (pure stdlib, no API):
-  file: `meet_bot/bots/test_tts_provider.py` (new)
+- [ ] B1. Add two fields to the `Meeting` model:
+  file: `meet_bot/bots/models.py` (inside `class Meeting`)
 ```python
-import io
-import wave
-from django.test import SimpleTestCase
-from bots.tts.base import pcm_to_wav
-
-
-class PcmToWavTests(SimpleTestCase):
-    def test_wraps_raw_pcm_in_valid_wav_header(self):
-        pcm = b"\x00\x01" * 100          # fake 16-bit samples
-        wav = pcm_to_wav(pcm, rate=24000, channels=1, sample_width=2)
-        self.assertEqual(wav[:4], b"RIFF")            # it's a WAV container now
-        with wave.open(io.BytesIO(wav), "rb") as wf:
-            self.assertEqual(wf.getframerate(), 24000)
-            self.assertEqual(wf.getnchannels(), 1)
-            self.assertEqual(wf.getsampwidth(), 2)
-            self.assertEqual(wf.readframes(wf.getnframes()), pcm)
+    # Per-turn responder election (P15). The "turn marker" is the timestamp_ms of the last
+    # human utterance that has been claimed; `active_responder` is the bot object_id that won.
+    active_responder_turn = models.BigIntegerField(default=0)
+    active_responder = models.CharField(max_length=32, blank=True, default="")
 ```
-  Verify (must FAIL — module doesn't exist): `venv/bin/python meet_bot/manage.py test bots.test_tts_provider.PcmToWavTests`
+  Then make the migration:
+  `venv/bin/python meet_bot/manage.py makemigrations bots`
+  Verify: `venv/bin/python meet_bot/manage.py migrate && venv/bin/python meet_bot/manage.py check`
+  (a new migration file appears under `bots/migrations/` and applies cleanly)
 
-- [ ] B2. Create the package + base class + helper to make B1 pass:
-  files: `meet_bot/bots/tts/__init__.py` (leave empty for now) and `meet_bot/bots/tts/base.py`
+## Phase C — `turn_boundary_reached` (test-first)
+
+- [ ] C1. Write the failing tests, INCLUDING the required "ignores the bot's own speech" case:
+  file: `meet_bot/bots/test_turn_taking.py` (new)
 ```python
-# meet_bot/bots/tts/base.py
-import io
-import wave
-from abc import ABC, abstractmethod
+from django.test import TestCase
+from django.test import override_settings
+from bots.models import Meeting, Participant, Utterance
+from bots.bot_controller.turn_taking import turn_boundary_reached
 
 
-def pcm_to_wav(pcm: bytes, *, rate: int = 24000, channels: int = 1,
-               sample_width: int = 2) -> bytes:
-    """Wrap raw PCM (what Gemini TTS returns) in a real WAV header so it's playable."""
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(channels)
-        wf.setsampwidth(sample_width)
-        wf.setframerate(rate)
-        wf.writeframes(pcm)
-    return buf.getvalue()
+@override_settings(TURN_SILENCE_SECONDS=2.0)
+class TurnBoundaryTests(TestCase):
+    def setUp(self):
+        self.m = Meeting.objects.create(meeting_url="https://meet.google.com/x")
+        self.human = Participant.objects.create(meeting=self.m, uuid="Alice", full_name="Alice")
+        self.bot = Participant.objects.create(meeting=self.m, uuid="MyBot",
+                                              full_name="MyBot", is_bot=True)
 
+    def _utt(self, participant, ts_ms, dur_ms, suid):
+        return Utterance.objects.create(meeting=self.m, participant=participant, text="hi",
+                                        timestamp_ms=ts_ms, duration_ms=dur_ms, source_uuid=suid)
 
-class TTSProvider(ABC):
-    """Turns one reply string into complete WAV audio bytes."""
+    def test_no_human_utterance_is_not_a_boundary(self):
+        self.assertFalse(turn_boundary_reached(self.m, now_ms=1_000_000))
 
-    @abstractmethod
-    def synthesize(self, text: str) -> bytes:
-        ...
+    def test_recent_human_utterance_is_not_a_boundary(self):
+        self._utt(self.human, ts_ms=1_000_000, dur_ms=0, suid="a-1")  # ended at 1_000_000
+        self.assertFalse(turn_boundary_reached(self.m, now_ms=1_001_000))  # only 1s of silence
+
+    def test_long_silence_is_a_boundary(self):
+        self._utt(self.human, ts_ms=1_000_000, dur_ms=0, suid="a-1")
+        self.assertTrue(turn_boundary_reached(self.m, now_ms=1_005_000))   # 5s of silence
+
+    def test_ignores_the_bots_own_recent_speech(self):
+        self._utt(self.human, ts_ms=1_000_000, dur_ms=0, suid="a-1")      # human, long ago
+        self._utt(self.bot, ts_ms=1_004_900, dur_ms=0, suid="b-1")        # BOT spoke 0.1s ago
+        # The bot's own speech must NOT reset the silence clock:
+        self.assertTrue(turn_boundary_reached(self.m, now_ms=1_005_000))
 ```
-  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_tts_provider.PcmToWavTests`
+  Verify (must FAIL — module doesn't exist): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.TurnBoundaryTests`
 
-## Phase C — Gemini TTS backend (test-first, mocked — no real API)
-
-- [ ] C1. Write the failing test that the backend calls the SDK, then wraps the returned PCM in
-  WAV — with the SDK client fully MOCKED (no key, no network):
-  file: `meet_bot/bots/test_tts_provider.py` (add a class)
+- [ ] C2. Implement the read-only helper + boundary check:
+  file: `meet_bot/bots/bot_controller/turn_taking.py`
 ```python
-from unittest import mock
-from django.test import SimpleTestCase
-from bots.tts.gemini import GeminiTTSProvider
-
-
-class GeminiTTSBackendTests(SimpleTestCase):
-    def test_returns_wav_wrapping_the_pcm_from_the_api(self):
-        raw_pcm = b"\x10\x20" * 50
-        # Build the nested response shape the SDK returns: response.candidates[0]
-        # .content.parts[0].inline_data.data == raw PCM bytes.
-        part = mock.Mock(); part.inline_data.data = raw_pcm
-        response = mock.Mock()
-        response.candidates = [mock.Mock(content=mock.Mock(parts=[part]))]
-        fake_client = mock.Mock()
-        fake_client.models.generate_content.return_value = response
-        with mock.patch("bots.tts.gemini.genai.Client", return_value=fake_client):
-            wav = GeminiTTSProvider().synthesize("Hello")
-        self.assertEqual(wav[:4], b"RIFF")   # PCM was wrapped into WAV
-```
-  Verify (must FAIL): `venv/bin/python meet_bot/manage.py test bots.test_tts_provider.GeminiTTSBackendTests`
-
-- [ ] C2. Implement the backend. It reads config, calls the SDK, extracts raw PCM, and wraps it
-  with `pcm_to_wav`. Shape below — confirm exact SDK call/field names against the installed
-  `google-genai` docs (TTS is preview and may differ); the WAV-wrapping is the fixed part:
-  file: `meet_bot/bots/tts/gemini.py`
-```python
+import time
 from django.conf import settings
-from google import genai
-from google.genai import types
-from bots.tts.base import TTSProvider, pcm_to_wav
+from bots.models import Meeting, Utterance
 
 
-class GeminiTTSProvider(TTSProvider):
-    def __init__(self) -> None:
-        self._model = settings.GEMINI_TTS_MODEL
-        self._voice = settings.GEMINI_TTS_VOICE
-        self._api_key = settings.GEMINI_API_KEY   # used only at call time
-
-    def synthesize(self, text: str) -> bytes:
-        client = genai.Client(api_key=self._api_key)
-        response = client.models.generate_content(
-            model=self._model,
-            contents=text,
-            config=types.GenerateContentConfig(
-                response_modalities=["AUDIO"],
-                speech_config=types.SpeechConfig(
-                    voice_config=types.VoiceConfig(
-                        prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                            voice_name=self._voice
-                        )
-                    )
-                ),
-            ),
-        )
-        pcm = response.candidates[0].content.parts[0].inline_data.data
-        # Gemini TTS returns raw 16-bit mono 24kHz PCM -> must become WAV.
-        return pcm_to_wav(pcm, rate=24000, channels=1, sample_width=2)
-```
-  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_tts_provider.GeminiTTSBackendTests`
-
-## Phase D — Provider selection / factory (test-first)
-
-- [ ] D1. Write the failing selection test (mirrors P13's `get_response_provider`):
-  file: `meet_bot/bots/test_tts_provider.py` (add a class)
-```python
-from django.test import SimpleTestCase, override_settings
-from bots.tts import get_tts_provider
-from bots.tts.gemini import GeminiTTSProvider
-
-
-class TTSProviderSelectionTests(SimpleTestCase):
-    @override_settings(TTS_PROVIDER="gemini")
-    def test_returns_gemini_when_configured(self):
-        self.assertIsInstance(get_tts_provider(), GeminiTTSProvider)
-
-    @override_settings(TTS_PROVIDER="nope")
-    def test_unknown_provider_raises(self):
-        with self.assertRaises(ValueError):
-            get_tts_provider()
-```
-  Verify (must FAIL): `venv/bin/python meet_bot/manage.py test bots.test_tts_provider.TTSProviderSelectionTests`
-
-- [ ] D2. Implement the registry + factory (read selection at CALL time so `override_settings`
-  works; registry is the only thing a future backend edits):
-  file: `meet_bot/bots/tts/__init__.py`
-```python
-from django.conf import settings
-from bots.tts.base import TTSProvider
-from bots.tts.gemini import GeminiTTSProvider
-
-_PROVIDERS: dict[str, type[TTSProvider]] = {
-    "gemini": GeminiTTSProvider,   # add "openai" / "cygnus" here later
-}
-
-
-def get_tts_provider() -> TTSProvider:
-    name = settings.TTS_PROVIDER
-    try:
-        provider_cls = _PROVIDERS[name]
-    except KeyError:
-        raise ValueError(f"Unknown TTS_PROVIDER: {name!r}. Known: {sorted(_PROVIDERS)}")
-    return provider_cls()
-```
-  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_tts_provider.TTSProviderSelectionTests`
-
-## Phase E — Playback into the meeting via the EXISTING sink (test-first, mocked)
-
-- [ ] E1. Write the failing test that the playback function feeds WAV bytes to `paplay` on the
-  AudioInjector's existing sink — with `subprocess` MOCKED (no real audio device):
-  file: `meet_bot/bots/test_tts_provider.py` (add a class)
-```python
-from unittest import mock
-from django.test import SimpleTestCase
-from bots.live.audio_inject import AudioInjector
-from bots.tts.playback import play_wav_into_meeting
-
-
-class PlaybackTests(SimpleTestCase):
-    def test_plays_wav_into_the_injectors_sink(self):
-        injector = AudioInjector(sink_name="vmic_test", ws_port=7000)  # object only; no PulseAudio
-        wav = b"RIFF....fake wav...."
-        with mock.patch("bots.tts.playback.subprocess.run") as run:
-            play_wav_into_meeting(injector, wav)
-        args, kwargs = run.call_args
-        self.assertIn("paplay", args[0])
-        self.assertIn("--device=vmic_test", args[0])   # the SAME talk-in sink
-        self.assertEqual(kwargs.get("input"), wav)     # WAV bytes fed via stdin
-```
-  Verify (must FAIL): `venv/bin/python meet_bot/manage.py test bots.test_tts_provider.PlaybackTests`
-
-- [ ] E2. Implement the one small playback function. It reuses the injector's existing sink;
-  `paplay` reads the WAV header itself, so the 24 kHz rate is handled correctly without touching
-  the talk-in `pacat` (which is 16 kHz). It does NOT modify `AudioInjector`:
-  file: `meet_bot/bots/tts/playback.py`
-```python
-import subprocess
-from bots.live.audio_inject import AudioInjector
-
-
-def play_wav_into_meeting(audio_injector: AudioInjector, wav_bytes: bytes) -> None:
-    """Play WAV bytes into the meeting via the bot's EXISTING talk-in sink.
-
-    Reuses the null-sink AudioInjector already created (self.sink_name) — the same sink
-    manual talk-in plays into and Chrome captures. `paplay` auto-detects the WAV format.
-    """
-    subprocess.run(
-        ["paplay", f"--device={audio_injector.sink_name}"],
-        input=wav_bytes,
-        check=True,
+def _last_human_utterance(meeting: Meeting) -> Utterance | None:
+    """Most recent utterance NOT produced by a bot (is_bot=False)."""
+    return (
+        meeting.utterances.filter(participant__is_bot=False)
+        .order_by("-timestamp_ms")
+        .first()
     )
+
+
+def turn_boundary_reached(meeting: Meeting, now_ms: int | None = None) -> bool:
+    """True if TURN_SILENCE_SECONDS has passed since the last HUMAN utterance ended."""
+    last = _last_human_utterance(meeting)
+    if last is None:
+        return False
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    ended_ms = last.timestamp_ms + (last.duration_ms or 0)
+    return (now_ms - ended_ms) >= settings.TURN_SILENCE_SECONDS * 1000
 ```
-  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_tts_provider.PlaybackTests`
+  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.TurnBoundaryTests`
 
-## Phase F — Full offline verification (all mocked, CI-safe)
+## Phase D — `claim_turn` (test-first) — the atomicity guard (most important)
 
-- [ ] F1. Run the whole suite + system check; everything green, no real API and no audio device
-  touched:
+- [ ] D1. Write the failing tests. The FIRST is the critical one (two bots, same turn, only one
+  wins). It proves atomicity by exercising the REAL conditional UPDATE against a real DB row —
+  there is no Python check-then-write to mock, so first=True/second=False on the SAME marker can
+  only come from the `WHERE active_responder_turn != marker` clause itself:
+  file: `meet_bot/bots/test_turn_taking.py` (add a class)
+```python
+from bots.bot_controller.turn_taking import claim_turn
+
+
+class ClaimTurnTests(TestCase):
+    def setUp(self):
+        self.m = Meeting.objects.create(meeting_url="https://meet.google.com/y")
+        self.human = Participant.objects.create(meeting=self.m, uuid="Alice", full_name="Alice")
+
+    def _human_spoke_at(self, ts_ms, suid):
+        Utterance.objects.create(meeting=self.m, participant=self.human, text="hi",
+                                 timestamp_ms=ts_ms, duration_ms=0, source_uuid=suid)
+
+    def test_only_one_bot_wins_the_same_turn(self):
+        self._human_spoke_at(1_000_000, "a-1")
+        self.assertTrue(claim_turn(self.m, "bot_AAA"))    # first caller wins
+        self.assertFalse(claim_turn(self.m, "bot_BBB"))   # same turn -> everyone else loses
+        self.m.refresh_from_db()
+        self.assertEqual(self.m.active_responder, "bot_AAA")
+
+    def test_a_new_human_turn_allows_a_new_claim(self):
+        self._human_spoke_at(1_000_000, "a-1")
+        self.assertTrue(claim_turn(self.m, "bot_AAA"))
+        self._human_spoke_at(1_009_000, "a-2")            # a NEW human utterance = new turn
+        self.assertTrue(claim_turn(self.m, "bot_BBB"))    # fresh election every turn
+
+    def test_cannot_claim_when_no_human_has_spoken(self):
+        self.assertFalse(claim_turn(self.m, "bot_AAA"))
+```
+  Verify (must FAIL): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.ClaimTurnTests`
+
+- [ ] D2. Implement the atomic claim (one UPDATE statement; no in-memory logic):
+  file: `meet_bot/bots/bot_controller/turn_taking.py` (add to the same module)
+```python
+def claim_turn(meeting: Meeting, bot_identity: str) -> bool:
+    """Atomically claim the right to respond to the CURRENT turn. True only for the winner.
+
+    The current turn is identified by the last human utterance's timestamp_ms. The claim is a
+    single `UPDATE meeting SET active_responder_turn=marker WHERE active_responder_turn != marker`
+    — the database, not Python, decides the single winner, so this is safe under concurrent
+    calls from many bot processes.
+    """
+    last = _last_human_utterance(meeting)
+    if last is None:
+        return False                      # no human turn to respond to yet
+    turn_marker = last.timestamp_ms
+    claimed = (
+        Meeting.objects.filter(pk=meeting.pk)
+        .exclude(active_responder_turn=turn_marker)
+        .update(active_responder_turn=turn_marker, active_responder=bot_identity)
+    )
+    return claimed == 1
+```
+  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.ClaimTurnTests`
+
+- [ ] D3. (Stronger, optional) Add a real-concurrency test with threads. On SQLite this may
+  serialize (WAL + busy-timeout are set in `bots/apps.py`); it is most meaningful against
+  Postgres, but even serialized it must never produce two winners:
+  file: `meet_bot/bots/test_turn_taking.py` (add a class)
+```python
+import threading
+from django.test import TransactionTestCase
+from bots.models import Meeting, Participant, Utterance
+from bots.bot_controller.turn_taking import claim_turn
+
+
+class ClaimTurnConcurrencyTests(TransactionTestCase):
+    def test_five_bots_one_winner(self):
+        m = Meeting.objects.create(meeting_url="https://meet.google.com/z")
+        p = Participant.objects.create(meeting=m, uuid="Alice", full_name="Alice")
+        Utterance.objects.create(meeting=m, participant=p, text="hi",
+                                 timestamp_ms=1_000_000, duration_ms=0, source_uuid="a-1")
+        results, lock = [], threading.Lock()
+
+        def worker(name):
+            from django.db import connection
+            won = claim_turn(m, name)
+            connection.close()
+            with lock:
+                results.append(won)
+
+        threads = [threading.Thread(target=worker, args=(f"bot_{i}",)) for i in range(5)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual(results.count(True), 1)   # exactly ONE winner
+```
+  Verify: `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.ClaimTurnConcurrencyTests`
+  (If SQLite raises "database is locked", note it and rely on D1 as the correctness proof; the
+  single-statement UPDATE is the actual guarantee. Re-run against Postgres if available.)
+
+## Phase E — Mark the bot's own Participant (the self-identification the repo lacks)
+
+- [ ] E1. Write the failing test that a bot's participant can be flagged, and is then excluded
+  from the silence calc:
+  file: `meet_bot/bots/test_turn_taking.py` (add a class)
+```python
+from bots.bot_controller.turn_taking import mark_bot_participant, turn_boundary_reached
+
+
+class MarkBotParticipantTests(TestCase):
+    def test_marks_participant_matching_the_bot_display_name(self):
+        m = Meeting.objects.create(meeting_url="https://meet.google.com/w")
+        Participant.objects.create(meeting=m, uuid="MyBot", full_name="MyBot")  # is_bot False
+        count = mark_bot_participant(m, "MyBot")
+        self.assertEqual(count, 1)
+        self.assertTrue(Participant.objects.get(meeting=m, uuid="MyBot").is_bot)
+```
+  Verify (must FAIL): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.MarkBotParticipantTests`
+
+- [ ] E2. Implement it (display-name match — this is how the bot's own speech is recognised):
+  file: `meet_bot/bots/bot_controller/turn_taking.py` (add to the same module)
+```python
+from bots.models import Participant
+
+
+def mark_bot_participant(meeting: Meeting, display_name: str) -> int:
+    """Flag the Participant(s) whose name matches the bot's display name as is_bot=True.
+
+    Google Meet attributes the bot's own captions to a participant named exactly `display_name`
+    (the bot's `Bot.name`). Marking it lets turn_boundary_reached ignore the bot's own speech.
+    NOTE: relies on Meet showing the bot under that exact name; if Meet renames it, adjust here.
+    """
+    return Participant.objects.filter(
+        meeting=meeting, full_name=display_name, is_bot=False
+    ).update(is_bot=True)
+```
+  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_turn_taking.MarkBotParticipantTests`
+  (Calling this during the live transcription loop is P16's job — P15 only provides it.)
+
+## Phase F — Full offline verification (all real DB, no meeting)
+
+- [ ] F1. Whole suite + system check green:
   Verify: `venv/bin/python meet_bot/manage.py test bots && venv/bin/python meet_bot/manage.py check`
 
-## Phase G — LIVE check #1: does the SYNTHESIS sound right? (by ear, no meeting yet)
+## Phase G — LIVE check: two real bots, one real meeting
 
-This isolates the FIRST failure point (Gemini TTS synthesis) with zero meeting/routing involved.
+This proves the two acceptance behaviours against reality. Nothing here generates replies or
+audio (that is P16) — you are only observing the two booleans / the DB.
 
-- [ ] G1. Put a real key in `.env` (`GEMINI_API_KEY=...`), synthesize a sentence, save it, play
-  it locally, and confirm BY EAR it sounds like correct speech.
-  In `venv/bin/python meet_bot/manage.py shell`:
+- [ ] G1. Start TWO bots in the SAME test meeting (`POST /api/bots/join/` twice) and admit both.
+  Have a human speak one full sentence, then STOP talking. In a shell, watch the claim outcome:
+  `venv/bin/python meet_bot/manage.py shell`
 ```python
-from bots.tts import get_tts_provider
-wav = get_tts_provider().synthesize("Hello, this is a test of the meeting bot voice.")
-open("/tmp/tts_test.wav", "wb").write(wav)
-print("bytes:", len(wav), "starts with:", wav[:4])
+from bots.models import Meeting
+from bots.bot_controller.turn_taking import turn_boundary_reached, claim_turn
+m = Meeting.objects.filter(meeting_url__contains="<your-code>").latest("created_at")
+print("boundary?", turn_boundary_reached(m))
+print("botA claim:", claim_turn(m, "bot_A"))
+print("botB claim:", claim_turn(m, "bot_B"))   # same turn -> must be False
 ```
-  Then exit the shell and play it (use whichever is available — `aplay` is installed via
-  alsa-utils, `paplay` via pulseaudio-utils):
-  `aplay /tmp/tts_test.wav`   (or `paplay /tmp/tts_test.wav`)
-  Verify: you HEAR the sentence clearly. If it's silent/garbled, the bug is in synthesis or the
-  WAV wrapping (Phase C / B) — fix there before touching the meeting. Keep `/tmp/tts_test.wav`
-  for Phase H.
-
-## Phase H — LIVE check #2: is that audio audible IN the meeting? (routing only)
-
-This isolates the SECOND, separate failure point (routing/playback into the meeting). It uses
-the SAME known-good `/tmp/tts_test.wav` from Phase G, so synthesis is NOT a variable here.
-**If Phase G sounded fine but this step is silent to participants, the bug is in the
-routing/playback (the sink/`paplay` path), NOT in synthesis — look there first.**
-
-- [ ] H1. Start a real bot in a test meeting (via `POST /api/bots/join/`, as usual) and admit
-  it. Find that bot's talk-in sink name (it is `vmic_<bot_object_id>`):
-  `docker compose exec app pactl list sinks short`   (look for the `vmic_...` sink)
-- [ ] H2. Play the known-good WAV into that sink — this is exactly what `play_wav_into_meeting`
-  does internally, so it verifies the P14 playback route end-to-end:
-  `docker compose exec app sh -c 'paplay --device=vmic_<bot_object_id> /tmp/tts_test.wav'`
-  (If `/tmp/tts_test.wav` was created outside the container, copy it in first, or re-run G1's
-  synth inside the container.)
-  Verify: other participants in the meeting HEAR the sentence. If yes, P14's two deliverables
-  (text→WAV synthesis, and WAV→meeting playback via the existing sink) both work.
-
-- [ ] H3. Note for later (NOT this task): actually calling `play_wav_into_meeting(controller._audio,
-  synthesize(reply))` from the live response loop is orchestration — that belongs to **P16**,
-  not P14. Leave P14 close-out/marking to your normal workflow.md step once G1 and H2 pass.
+  Verify: after the human stops for > `TURN_SILENCE_SECONDS`, `boundary?` is True, and exactly
+  ONE of the two claims is True (the other False). Check `m.refresh_from_db(); m.active_responder`
+  shows the winner. Repeat after a new human sentence → a fresh single winner.
+- [ ] G2. Confirm a natural MID-sentence pause does NOT prematurely return True: while the human
+  is still speaking (short pauses between words/clauses, each shorter than
+  `TURN_SILENCE_SECONDS`), `turn_boundary_reached(m)` should stay False; it flips True only after
+  a real full stop. (If short pauses trip it, raise `TURN_SILENCE_SECONDS` in `.env`; the
+  smarter semantic-completeness classifier is explicitly out of scope for P15.)
+- [ ] G3. When F1 is green and G1/G2 behave as above, P15's acceptance is met. Leave marking
+  P15 done to your normal workflow.md close-out.

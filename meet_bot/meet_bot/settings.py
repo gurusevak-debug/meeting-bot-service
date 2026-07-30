@@ -47,6 +47,11 @@ AI_RESPONSE_PROVIDER = env("AI_RESPONSE_PROVIDER", default="gemini")
 GEMINI_API_KEY = env("GEMINI_API_KEY", default="")
 GEMINI_MODEL = env("GEMINI_MODEL", default="gemini-1.5-flash")
 
+# ---- TTS provider (P14) ----
+TTS_PROVIDER = env("TTS_PROVIDER", default="gemini")
+GEMINI_TTS_MODEL = env("GEMINI_TTS_MODEL", default="gemini-3.1-flash-tts-preview")
+GEMINI_TTS_VOICE = env("GEMINI_TTS_VOICE", default="Kore")
+
 # Application definition
 
 INSTALLED_APPS = [
@@ -60,7 +65,7 @@ INSTALLED_APPS = [
     'rest_framework.authtoken',
     'channels',
     'bots',
-    'django_extensions',
+    # 'django_extensions',
 ]
 
 REST_FRAMEWORK = {
