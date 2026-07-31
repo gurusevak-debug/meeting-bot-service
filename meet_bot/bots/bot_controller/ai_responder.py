@@ -10,6 +10,8 @@ from bots.tts.playback import play_wav_into_meeting
 
 from bots.models import Participant
 
+from bots.models import Meeting, Participant
+
 
 logger = logging.getLogger(__name__)
 
@@ -28,12 +30,13 @@ class AIResponder:
     """Runs the per-turn AI voice sequence for ONE bot, on its own thread."""
 
     def __init__(self, meeting, bot_identity, bot_display_name, audio_injector,
-                 poll_seconds: float = 2.0) -> None:
+                 poll_seconds: float = 2.0, system_prompt: str = "") -> None:
         self.meeting = meeting
         self.bot_identity = bot_identity
         self.bot_display_name = bot_display_name
         self.audio_injector = audio_injector
         self.poll_seconds = poll_seconds
+        self.system_prompt = system_prompt
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -44,6 +47,9 @@ class AIResponder:
             return
         try:
             context = build_context(self.meeting)
+            if self.system_prompt:
+                context = [{"speaker": "system", "text": self.system_prompt}] + context
+
             reply = get_response_provider().generate_reply(context)
             if not (reply or "").strip():
                 return
@@ -58,6 +64,7 @@ class AIResponder:
         self._thread.start()
 
     def _loop(self) -> None:
+        self._open_if_configured()          # one-time proactive opening (P18)
         while not self._stop.is_set():
             try:
                 self.run_once()
@@ -69,3 +76,31 @@ class AIResponder:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=5)
+
+    def _claim_opening(self) -> bool:
+        """Atomically claim the one-time proactive opening. True for exactly one bot."""
+        claimed = Meeting.objects.filter(
+            pk=self.meeting.pk, opening_done=False
+        ).update(opening_done=True)
+        return claimed == 1
+    
+    def _open_if_configured(self) -> None:
+        """Speak a one-time opening built from the system prompt, if set and we win the claim.
+
+        Bypasses turn_boundary_reached/claim_turn (there is no human turn yet). The separate
+        opening_done claim means only one conversational bot opens, and it can't double-fire
+        with the normal per-turn loop.
+        """
+        if not self.system_prompt:
+            return
+        if not self._claim_opening():
+            return
+        try:
+            context = [{"speaker": "system", "text": self.system_prompt}]
+            reply = get_response_provider().generate_reply(context)
+            if not (reply or "").strip():
+                return
+            wav = get_tts_provider().synthesize(reply)
+            play_wav_into_meeting(self.audio_injector, wav)
+        except Exception:
+            logger.exception("AI opening failed for %s; staying silent", self.bot_identity)

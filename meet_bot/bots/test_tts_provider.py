@@ -21,11 +21,11 @@ class GeminiTTSBackendTests(SimpleTestCase):
         self.assertEqual(wav[:4], b"RIFF")   # PCM was wrapped into WAV
 
 class TTSProviderSelectionTests(SimpleTestCase):
-    @override_settings(TTS_PROVIDER="gemini")
+    @override_settings(TTS_PROVIDER="gemini", TTS_FALLBACK_PROVIDERS=[])
     def test_returns_gemini_when_configured(self):
         self.assertIsInstance(get_tts_provider(), GeminiTTSProvider)
 
-    @override_settings(TTS_PROVIDER="nope")
+    @override_settings(TTS_PROVIDER="nope", TTS_FALLBACK_PROVIDERS=[])
     def test_unknown_provider_raises(self):
         with self.assertRaises(ValueError):
             get_tts_provider()

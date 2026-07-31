@@ -1,416 +1,465 @@
-# task.md — P6.6: Fix duplicate/overlapping Utterance storage
+# task.md — P18: System prompt + proactive opening (why the bot is there / how it behaves)
 
-Why/what: see **P6.6** in `ALL_TASKS.md` (the "why"). This file is only the ordered "how".
-Follow subtasks strictly top-to-bottom. Legend (same as ALL_TASKS.md): `[ ]` todo,
-`[~]` in progress, `[x]` verified done.
+Expands **P18** in `ALL_TASKS.md`. Give a conversational bot a `system_prompt` that reaches the
+AI provider on EVERY turn, and — when a prompt is set — have it open the meeting once, unprompted,
+without racing the normal turn loop. Follow steps top-to-bottom. Legend: `[ ]` todo, `[~]` doing,
+`[x]` verified done. Run from repo root with `venv/bin/python meet_bot/manage.py ...`.
 
-> **STATUS UPDATE (post-Group-H field testing):** Groups A–F shipped the per-speaker fix, but
-> live testing surfaced TWO further problems that Groups A–H do not cover. Do NOT re-run or
-> re-decide Groups A–H — they are done. New work starts at **Group I**.
->
-> 1. **Bug:** the `Utterance` table still contains many duplicate rows for the same spoken line.
->    Only the row where `is_final=True` has the right (final, deduped) text — every other row is
->    a leftover from an earlier, non-final version of the same caption. This means something in
->    the write path is `INSERT`-ing a new row per event instead of updating the same row.
->    → Fixed in **Group I** (root cause, no Redis involved).
-> 2. **Design change:** non-final (still-growing) captions should never reach Postgres at all.
->    They should live in Redis only, as a working cache, and get promoted to a single Postgres
->    `Utterance` row only once `CaptionTracker` finalizes them. If the bot process ends (clean
->    shutdown OR crash), whatever is still sitting in Redis must get finalized and written to
->    Postgres in the correct per-speaker order, then cleared from Redis.
->    → Fixed in **Groups J–K**.
->
-> Do Group I first and confirm it alone fixes the duplicate-rows symptom before touching Redis —
-> otherwise you can't tell which change fixed what.
+## Scope guardrails (read once)
+- IN scope: `Bot.system_prompt` + `Meeting.opening_done` fields (+ migration); serializer
+  `system_prompt` field + cross-field validation; threading `system_prompt` through
+  `elect_and_create_bot`/the join view (same pattern P17 used for `can_speak`); prepending a
+  system entry into every turn's context in `AIResponder.run_once`; the atomic one-time
+  `opening_done` claim and the proactive opening step that bypasses normal turn-taking.
+- OUT of scope: the optional filler/backchannel layer (part of P16, unrelated); fallback STT
+  (P19); any UI for entering a prompt (API/JSON only); changing WHO may set `can_speak`
+  (still out of scope, per P17); modifying P13/P14/P15 internals.
 
-## Locked design decision (do NOT re-decide while executing)
-The fix keeps the current Selenium-polling architecture (no injected-JS/websocket rewrite).
-Concretely:
-- `read_captions()` returns ONE dict per on-screen caption **row** (per speaker), not the
-  whole caption region as one text block. Row dict shape:
-  `{"speaker_id": str, "speaker_name": str | None, "text": str}`.
-- `CaptionTracker.observe()` takes that **list of rows** (not a string) and tracks each speaker
-  independently, keyed by `speaker_id`. It emits the SAME event shape it already emits
-  (`device_id`, `caption_id`, `speaker_name`, `text`, `is_final`), but with `device_id` =
-  the speaker's id and a `caption_id` counter kept PER speaker.
-- `ClosedCaptionManager` and `TranscriptStore` are NOT changed (they already dedupe by
-  `device_id:caption_id` / `source_uuid` and attribute by `device_id`/`full_name`).
-- `BotController._transcribe` passes the row list straight to `observe()`.
-- Per-speaker rows already isolate speakers, so cross-speaker overlap is gone. A prefix-dedup
-  safety net (Group F) handles the rarer within-speaker append case.
+## What already exists (quoted from the real, post-P17 files)
+- `meet_bot/bots/models.py`:
+  - `Meeting` has `active_responder_turn = models.BigIntegerField(default=0)` and
+    `active_responder = models.CharField(max_length=32, blank=True, default="")` — no
+    `opening_done` yet.
+  - `Bot` has `can_speak = models.BooleanField(default=False)` (added in P17) — no
+    `system_prompt` yet.
+- `meet_bot/bots/serializers.py` — `JoinRequestSerializer` has `meeting_url`, `name`,
+  `max_seconds`, `can_speak = serializers.BooleanField(required=False, default=False)`, and a
+  `validate_meeting_url`. There is no `validate()` (cross-field) method yet.
+- `meet_bot/bots/bot_controller/bot_controller.py`:
+  - `def elect_and_create_bot(meeting_url, name="Meet Bot", can_speak=False) -> Bot:` creates the
+    bot with `Bot.objects.create(meeting=meeting, name=name, role=role, can_speak=can_speak, last_heartbeat=timezone.now())`.
+  - The join view calls
+    `elect_and_create_bot(data["meeting_url"], data["name"], can_speak=data["can_speak"])`
+    (`meet_bot/bots/views.py`).
+  - The voice-loop guard in `run()` (post-P17) is exactly:
+    ```python
+                if self.bot.can_speak and self.enable_media and self._audio is not None:
+                    register_self_participant(self.meeting, self.bot.name)
+                    self._ai_responder = AIResponder(
+                        meeting=self.meeting, bot_identity=self.bot.object_id,
+                        bot_display_name=self.bot.name, audio_injector=self._audio,
+                        poll_seconds=self.poll_seconds,
+                    )
+                    self._ai_responder.start()
+    ```
+- `meet_bot/bots/bot_controller/turn_taking.py` — `claim_turn` uses the atomic idiom we mirror:
+  `Meeting.objects.filter(pk=meeting.pk).exclude(active_responder_turn=marker).update(...)` and
+  returns `claimed == 1`. For the opening we use the simpler one-shot form
+  `Meeting.objects.filter(pk=meeting.pk, opening_done=False).update(opening_done=True)`.
+- `meet_bot/bots/bot_controller/ai_responder.py` — current `AIResponder`:
+  - `__init__(self, meeting, bot_identity, bot_display_name, audio_injector, poll_seconds=2.0)`
+    (no `system_prompt` param yet).
+  - `run_once` does: `if not turn_boundary_reached(self.meeting): return` →
+    `if not claim_turn(self.meeting, self.bot_identity): return` → `context = build_context(self.meeting)`
+    → `reply = get_response_provider().generate_reply(context)` → `synthesize` → `play_wav_into_meeting`.
+  - `_loop` calls `run_once` repeatedly until `stop()`.
+  - Module already imports `turn_boundary_reached, claim_turn, get_response_provider,
+    build_context, get_tts_provider, play_wav_into_meeting` and `Participant` from `bots.models`.
+- `meet_bot/bots/ai/context.py` — `build_context(meeting, limit=20) -> list[dict]` returns
+  `{"speaker": ..., "text": ...}` dicts. The provider only sees a `list[dict]`, so prepending a
+  `{"speaker": "system", "text": ...}` entry needs NO change to P13's abstraction.
+- Test helpers to reuse (name them, don't assume): `FakeAdapter` lives in
+  `meet_bot/bots/test_bot_controller.py`; `authenticate(client)` lives in
+  `meet_bot/bots/test_auth_helpers.py`.
 
-Run everything from the repo root with `venv/bin/python meet_bot/manage.py ...`.
-
-## Locked design decision for Groups I–L (do NOT re-decide while executing)
-
-- **Root cause first, cache second.** Group I fixes why duplicate rows exist at all (an upsert
-  bug). Groups J–K then change WHEN we write to Postgres (only on `is_final=True`), using Redis
-  purely as a durability buffer for the non-final in-progress text — Redis is NOT a new source of
-  truth and nothing downstream (API, AI pipeline) ever reads from it.
-- **Write path after this task:** `CaptionTracker.observe()/flush()` emit events exactly as today
-  (unchanged). `ClosedCaptionManager.upsert_caption(event)` branches on `event["is_final"]`:
-  - `False` → write/overwrite ONE Redis key for that `(device_id, caption_id)` pair with the
-    current text + a timestamp. **Do not touch Postgres.**
-  - `True` → write the Utterance row to Postgres via the existing `TranscriptStore` path (same as
-    today), then delete that Redis key.
-- **Redis key schema:** `interim:{meeting_object_id}:{device_id}:{caption_id}` → JSON value
-  `{"speaker_name": str|None, "text": str, "last_change": float epoch, "meeting_object_id": str}`.
-  TTL: 6 hours (safety net only — a real flush/recovery should always delete the key first).
-- **Clean shutdown:** when `BotController` stops normally, call `tracker.flush()` (already forces
-  every still-open speaker line to `is_final=True`), run each returned event through
-  `manager.upsert_caption()` + `manager.process()` exactly like the normal poll loop, THEN close
-  the meeting. This guarantees Redis is empty and Postgres has every utterance before exit.
-- **Crash recovery (process killed, flush never ran):** a standalone management command scans
-  Redis for leftover `interim:{meeting_object_id}:*` keys, groups by `device_id`, sorts each
-  speaker's leftover keys by `caption_id` (numeric, ascending) so multi-utterance recovery writes
-  in the right order, force-writes each as a final Utterance (apply the SAME prefix-dedup logic
-  `CaptionTracker` already uses, against that speaker's last stored Utterance text if any), then
-  deletes the keys. This command is the "figure out if it needs to go to the DB" logic — anything
-  still in Redis needs to go to the DB, full stop, because Redis is only ever supposed to hold
-  non-final text; if a key is still there, the bot died before finalizing it.
-- **Config:** reuse the `REDIS_URL` env var already reserved for P7 in `ALL_TASKS.md` — do not
-  invent a second Redis setting. Default to `redis://localhost:6379/0` for local dev.
-
----
-
-## Group A — Read & confirm (no code changes)
-
-- [x] A1. Open `meet_bot/bots/google_meet/google_meet_adapter.py` and confirm `read_captions()`
-  currently returns `[{"speaker": None, "text": <whole region text>}]` from `region.text`.
-  Verify: `grep -n "def read_captions" meet_bot/bots/google_meet/google_meet_adapter.py`
-- [x] A2. Open `meet_bot/bots/bot_controller/caption_tracker.py` and confirm `observe(self, text)`
-  takes a single string and tracks one global line.
-  Verify: `grep -n "def observe" meet_bot/bots/bot_controller/caption_tracker.py`
-- [x] A3. Open `meet_bot/bots/bot_controller/bot_controller.py` and confirm `_transcribe` does
-  `text = lines[0]["text"] if lines else ""` then `self.tracker.observe(text)`.
-  Verify: `grep -n "read_captions\|tracker.observe" meet_bot/bots/bot_controller/bot_controller.py`
-
-## Group B — Write failing tests (test-first; these must FAIL before the fix)
-
-- [x] B1. In `meet_bot/bots/test_transcript_store.py`, add a new `TestCase` class
-  `MultiSpeakerNoOverlapTests` that builds a `Meeting`, a `TranscriptStore`, a
-  `ClosedCaptionManager(store.save_utterance)`, and a `CaptionTracker(stable_seconds=3.0,
-  time_func=FakeClock())` (define/copy a `FakeClock` like the one in `test_caption_tracker.py`).
-  Reproduce the bug with staggered timing, driving `tracker.observe(rows)` (LIST of row dicts):
-  (1) User1 row `[{"speaker_id":"User1","speaker_name":"User1","text":"Hello"}]`, advance clock
-  3s, observe the same row again to finalize; `manager.process()`.
-  (2) advance 5s; now BOTH rows are on screen (User1's finalized line is still visible), so
-  observe `[{"speaker_id":"User1",...,"text":"Hello"},
-  {"speaker_id":"User2","speaker_name":"User2","text":"Hi"}]`; advance 3s; observe the same two
-  rows again; `manager.process()`.
-  Assert: exactly 2 `Utterance` rows; ordered texts `["Hello","Hi"]`; speakers `User1`/`User2`;
-  and NO single utterance contains both "Hello" and "Hi".
-  Verify (must FAIL now): `venv/bin/python meet_bot/manage.py test bots.test_transcript_store.MultiSpeakerNoOverlapTests`
-- [x] B2. In `meet_bot/bots/test_caption_tracker.py`, add `test_two_speakers_tracked_independently`:
-  observe one list containing two speakers' rows growing, assert two events with DIFFERENT
-  `device_id` values and both `is_final` False.
-  Verify (must FAIL now): `venv/bin/python meet_bot/manage.py test bots.test_caption_tracker.CaptionTrackerTests.test_two_speakers_tracked_independently`
-- [x] B3. In `test_caption_tracker.py`, add `test_two_speakers_finalize_same_cycle`: two speakers'
-  rows, advance clock past `stable_seconds`, observe the same two rows once; assert the single
-  `observe()` call returns TWO `is_final=True` events (one per speaker).
-  Verify (must FAIL now): `venv/bin/python meet_bot/manage.py test bots.test_caption_tracker.CaptionTrackerTests.test_two_speakers_finalize_same_cycle`
-- [x] B4. In `test_caption_tracker.py`, add `test_speaker_row_vanishes_is_finalized`: observe a
-  speaker's row (non-final), then observe an EMPTY list (row gone); assert the second call
-  returns one `is_final=True` event for that speaker.
-  Verify (must FAIL now): `venv/bin/python meet_bot/manage.py test bots.test_caption_tracker.CaptionTrackerTests.test_speaker_row_vanishes_is_finalized`
-- [x] B5. In `test_caption_tracker.py`, add `test_same_speaker_second_utterance_new_caption_id`:
-  observe speaker row "Hello", advance 3s, observe "Hello" (finalize), then observe a row from
-  the SAME speaker with text "Bye"; assert the "Bye" event has a DIFFERENT `caption_id` than the
-  "Hello" event.
-  Verify (must FAIL now): `venv/bin/python meet_bot/manage.py test bots.test_caption_tracker.CaptionTrackerTests.test_same_speaker_second_utterance_new_caption_id`
-- [x] B6. In `test_caption_tracker.py`, add `test_blank_rows_are_ignored`: observe a list with a
-  row whose `text` is `"   "`; assert `observe()` returns `[]`.
-  Verify (must FAIL now — signature change): `venv/bin/python meet_bot/manage.py test bots.test_caption_tracker.CaptionTrackerTests.test_blank_rows_are_ignored`
-- [x] B7. In `test_caption_tracker.py`, add `test_within_speaker_append_is_deduped`: observe
-  speaker row "Hello", advance 3s, observe "Hello" (finalize → event text "Hello"); then observe
-  the SAME speaker with text "Hello Bye" (Meet appended), advance 3s, observe "Hello Bye" again
-  to finalize; assert the SECOND final event's `text` is `"Bye"` (prefix "Hello " stripped), not
-  "Hello Bye".
-  Verify (must FAIL now): `venv/bin/python meet_bot/manage.py test bots.test_caption_tracker.CaptionTrackerTests.test_within_speaker_append_is_deduped`
-
-## Group C — Per-line tracking & finalization (`CaptionTracker`)
-
-- [x] C1. In `meet_bot/bots/test_caption_tracker.py`, migrate the FIVE existing tests
-  (`test_growing_text_stays_non_final_same_caption`, `test_stable_text_becomes_final`,
-  `test_new_sentence_gets_new_caption_id`, `test_flush_finalizes_current`,
-  `test_empty_text_is_ignored`) from `observe("some text")` to the new list API by wrapping each
-  string as one row: `observe([{"speaker_id": "s1", "speaker_name": "s1", "text": "some text"}])`.
-  Leave their assertions otherwise unchanged.
-  Verify (they will FAIL until C2): `venv/bin/python meet_bot/manage.py test bots.test_caption_tracker`
-- [x] C2. Rewrite `CaptionTracker` in `meet_bot/bots/bot_controller/caption_tracker.py` to track
-  per-speaker state. Replace the single-line fields with a `dict[str, _SpeakerState]` keyed by
-  `speaker_id`, where each `_SpeakerState` holds: `caption_id: int`, `text: str`,
-  `last_change: float`, `finalized: bool`, `last_final_text: str`, `name: str | None`.
-  `observe(self, rows: list[dict]) -> list[dict]` does, using `now = self._now()`:
-  for each row with non-empty stripped `text` (skip blanks): let `sid = row["speaker_id"]`,
-  `name = row.get("speaker_name")`; if the speaker is untracked OR its state is `finalized`,
-  start a new line (`caption_id = prev.caption_id + 1 if prev else 1`, `finalized=False`,
-  `text=text`, `last_change=now`, carry `last_final_text` from prev if any) and emit an
-  `is_final=False` event; elif `text != state.text`, update text + `last_change=now` and emit
-  `is_final=False`; elif not finalized and `now - state.last_change >= stable_seconds`, set
-  `finalized=True` and emit a FINAL event. After the loop, for every tracked speaker whose
-  `speaker_id` was NOT in this call's rows and is not finalized, set `finalized=True` and emit a
-  FINAL event. Track the set of present ids to do this.
-  `flush(self)` emits a FINAL event for every tracked speaker that is not finalized.
-  The FINAL-event builder must apply prefix-dedup: `out = state.text`; if `state.last_final_text`
-  and `state.text.startswith(state.last_final_text)`, `out = state.text[len(state.last_final_text):].strip()`;
-  then set `state.last_final_text = state.text`; the event's `text` is `out`.
-  Every emitted event keeps the existing shape:
-  `{"device_id": sid, "caption_id": str(state.caption_id), "speaker_name": name, "text": <full text for non-final / deduped text for final>, "is_final": <bool>}`.
-  Verify: `venv/bin/python meet_bot/manage.py test bots.test_caption_tracker`
-  (all migrated tests from C1 and all new tests B2–B7 must now pass).
-
-## Group D — Per-line caption capture (`read_captions`)
-
-- [x] D1. In `meet_bot/bots/test_google_meet_adapter.py`, update `ReadCaptionsTests`:
-  keep `test_returns_empty_list_when_no_caption_region` as-is. Replace
-  `test_returns_caption_text_when_present` with `test_returns_one_dict_per_caption_row`: mock the
-  region so `region.find_elements(...)` returns two fake row elements; make each row element's
-  `find_elements(...)` return a fake speaker element (`.text` = "Alice"/"Bob") and a fake text
-  element (`.text` = "Hello"/"Hi"); assert `read_captions()` returns
-  `[{"speaker_id":"Alice","speaker_name":"Alice","text":"Hello"},
-  {"speaker_id":"Bob","speaker_name":"Bob","text":"Hi"}]`.
-  Verify (must FAIL until D2): `venv/bin/python meet_bot/manage.py test bots.test_google_meet_adapter.ReadCaptionsTests`
-- [x] D2. In `meet_bot/bots/google_meet/google_meet_adapter.py`, add three module-level selector
-  constants near the other selectors (these are STARTING values; Group G confirms them against a
-  real DOM):
-  `CAPTION_ROW_SELECTOR = ":scope > div"`,
-  `CAPTION_SPEAKER_SELECTOR = "[data-self-name], .zs7s8d, span:first-child"`,
-  `CAPTION_TEXT_SELECTOR = "div[jsname], .bh44bd, span:last-child"`.
-  Add a private helper `_first_text(self, element, css) -> str` that returns
-  `element.find_elements(By.CSS_SELECTOR, css)[0].text.strip()` if any match else `""`.
-- [x] D3. In the same file, rewrite `read_captions()` to: find the region via
-  `CAPTION_REGION_SELECTOR` (return `[]` if None); iterate
-  `region.find_elements(By.CSS_SELECTOR, CAPTION_ROW_SELECTOR)`; for each row build
-  `speaker_name = self._first_text(row, CAPTION_SPEAKER_SELECTOR) or None` and
-  `text = self._first_text(row, CAPTION_TEXT_SELECTOR)`; skip rows whose `text` is empty; append
-  `{"speaker_id": speaker_name or "unknown", "speaker_name": speaker_name, "text": text}`; return
-  the list.
-  Verify: `venv/bin/python meet_bot/manage.py test bots.test_google_meet_adapter.ReadCaptionsTests`
-
-## Group E — Wire the controller
-
-- [x] E1. In `meet_bot/bots/bot_controller/bot_controller.py`, in `_transcribe`, replace the two
-  lines `lines = adapter.read_captions()` / `text = lines[0]["text"] if lines else ""` and the
-  `for event in self.tracker.observe(text):` header with:
-  `for event in self.tracker.observe(adapter.read_captions()):` (keep the existing
-  `self.manager.upsert_caption(event)` body and the following `self.manager.process()`).
-  Verify: `venv/bin/python meet_bot/manage.py test bots.test_bot_controller`
-
-## Group F — Storage & speaker attribution (verify unchanged path works end-to-end)
-
-- [x] F1. Confirm `ClosedCaptionManager` and `TranscriptStore` still pass unchanged with the new
-  per-speaker events (they key on `device_id:caption_id` / `source_uuid = device_id-caption_id`
-  and set `Participant` from `device_id`/`full_name`).
-  Verify: `venv/bin/python meet_bot/manage.py test bots.test_caption_manager bots.test_transcript_store`
-- [x] F2. Confirm the Group B reproduction test now PASSES (one clean row per utterance, correct
-  speakers, no overlap).
-  Verify: `venv/bin/python meet_bot/manage.py test bots.test_transcript_store.MultiSpeakerNoOverlapTests`
-
-## Group G — Live DOM selector confirmation (the one non-unit step)
-
-- [ ] G1. Confirm/fix the real caption selectors from D2 against a live meeting (unit tests use
-  mocked elements and do NOT prove the selectors match Google Meet's actual DOM). Procedure:
-  join a real meeting with a bot, turn captions on, have two people speak; then in the bot's
-  Chrome (via the live-view/session page or DevTools on the Xvfb display) inspect the element
-  matched by `div[role="region"][aria-label="Captions"]`; verify each speaker's caption is a
-  separate element matched by `CAPTION_ROW_SELECTOR`, and that `CAPTION_SPEAKER_SELECTOR` and
-  `CAPTION_TEXT_SELECTOR` select the name and text within a row. If any is wrong, update the
-  constant in `google_meet_adapter.py` to the correct selector and re-run D3's test.
-  Verify: with a real meeting, `GET /api/meetings/<id>/transcript/` shows one row per spoken
-  utterance, attributed to the right speaker, with no repeated text. (Unit fallback if no live
-  meeting is available right now: `venv/bin/python meet_bot/manage.py test bots.test_google_meet_adapter.ReadCaptionsTests` — but leave G1 `[ ]` until the live check is actually done.)
-
-## Group H — Verify & close (Groups A–F only)
-
-- [ ] H1. Run the whole suite and the system check; confirm the Group B reproduction test passes
-  and nothing else broke.
-  Verify: `venv/bin/python meet_bot/manage.py test bots && venv/bin/python meet_bot/manage.py check`
-- [ ] H2. Do NOT flip P6.6 to `[x]` yet — Groups I–L below are also part of P6.6's scope (the
-  duplicate-row bug was found before P6.6 was fully closed out). Flip it in **Group L** instead.
+## Design (already decided — implement as-is)
+- Add `Bot.system_prompt` (free text, default `""`) and `Meeting.opening_done` (bool, default
+  `False`, the one-time atomic opening claim).
+- Serializer accepts optional `system_prompt` (max 2000 chars, default `""`) and rejects it with
+  400 if `can_speak` is False. Thread it onto the Bot exactly like `can_speak`.
+- `AIResponder` gains a `system_prompt`; `run_once` prepends `{"speaker":"system","text":prompt}`
+  to the freshly built context every turn (only when set). A one-time opening step runs once when
+  the thread starts: if a prompt is set AND this bot wins the atomic `opening_done` claim, it
+  speaks an opening built from just the prompt, bypassing `turn_boundary_reached`/`claim_turn`.
 
 ---
 
-## Group I — Root-cause the duplicate-row bug (no Redis yet)
+## Phase A — `Bot.system_prompt` + `Meeting.opening_done` fields + migration (test-first)
 
-- [ ] I1. Write a failing reproduction test in `meet_bot/bots/test_caption_manager.py`
-  (`DuplicateWriteTests`): build a `Meeting`, `TranscriptStore`, `ClosedCaptionManager`; call
-  `manager.upsert_caption({"device_id":"User1","caption_id":"1","speaker_name":"User1","text":"Hel","is_final":False})`,
-  then `manager.process()`, then `upsert_caption({...same device_id/caption_id...,"text":"Hello","is_final":False})`,
-  `manager.process()`, then `upsert_caption({...same ids...,"text":"Hello","is_final":True})`,
-  `manager.process()`. Assert `Utterance.objects.filter(source_uuid="User1-1").count() == 1` and
-  that row's `text == "Hello"`.
-  Verify (must FAIL now, showing the actual duplicate count): `venv/bin/python meet_bot/manage.py test bots.test_caption_manager.DuplicateWriteTests`
-- [ ] I2. Open `meet_bot/bots/bot_controller/closed_caption_manager.py` (or wherever
-  `ClosedCaptionManager`/`upsert_caption`/`process` live — grep first:
-  `grep -rn "class ClosedCaptionManager" meet_bot/bots/`) and read `upsert_caption` +
-  `process` + `TranscriptStore.save_utterance`. Identify whichever of these creates a NEW row
-  per call instead of updating by `source_uuid`. Common causes to check for specifically:
-  - `save_utterance` calls `Utterance.objects.create(...)` instead of
-    `Utterance.objects.update_or_create(source_uuid=..., defaults={...})`.
-  - `process()` iterates a pending-events list but never clears/replaces the entry for a
-    `device_id:caption_id` key that already has a queued event, so both the old (non-final) and
-    new (final) event get flushed separately.
-  Fix whichever is true using `update_or_create(source_uuid=f"{device_id}-{caption_id}", defaults={...})`
-  so repeated calls for the same key update one row.
-- [ ] I3. Verify: `venv/bin/python meet_bot/manage.py test bots.test_caption_manager bots.test_transcript_store bots.test_caption_manager.DuplicateWriteTests`
-  — I1's test now passes, and F1/F2's existing tests still pass (no regression).
+- [x] A1. Write the failing test for the new defaults:
+  file: `meet_bot/bots/test_system_prompt.py` (new)
+```python
+from django.test import TestCase
+from bots.models import Bot, Meeting
 
-## Group J — Redis interim cache (non-final captions never touch Postgres)
 
-- [ ] J1. Add Redis client dependency and setting. Add to `meet_bot/requirements.txt` (or
-  `pyproject.toml`): `redis>=5.0`. In `meet_bot/meet_bot/settings.py` add, next to the other
-  `env()` reads from P1:
-  ```python
-  REDIS_URL = env("REDIS_URL", default="redis://localhost:6379/0")
-  ```
-- [ ] J2. Create `meet_bot/bots/bot_controller/interim_cache.py`:
-  ```python
-  import json
-  import time
-  from django.conf import settings
-  import redis
+class NewFieldDefaultsTests(TestCase):
+    def test_bot_system_prompt_defaults_empty(self):
+        m = Meeting.objects.create(meeting_url="https://meet.google.com/x")
+        self.assertEqual(Bot.objects.create(meeting=m, role=Bot.Role.TRANSCRIBER).system_prompt, "")
 
-  _client = None
+    def test_meeting_opening_done_defaults_false(self):
+        self.assertFalse(Meeting.objects.create(meeting_url="https://meet.google.com/y").opening_done)
+```
+  Verify (must FAIL): `venv/bin/python meet_bot/manage.py test bots.test_system_prompt.NewFieldDefaultsTests`
 
-  def get_client():
-      global _client
-      if _client is None:
-          _client = redis.Redis.from_url(settings.REDIS_URL, decode_responses=True)
-      return _client
+- [x] A2. Add the fields, then migrate:
+  file: `meet_bot/bots/models.py` (inside `class Bot`, next to `can_speak`)
+```python
+    # P18: what the bot is there for / how to behave. Sent to the AI provider every turn.
+    system_prompt = models.TextField(blank=True, default="")
+```
+  file: `meet_bot/bots/models.py` (inside `class Meeting`, next to `active_responder`)
+```python
+    # P18: one-time atomic claim for the proactive opening (only one bot opens the meeting).
+    opening_done = models.BooleanField(default=False)
+```
+  Commands:
+  `venv/bin/python meet_bot/manage.py makemigrations bots`
+  `venv/bin/python meet_bot/manage.py migrate`
+  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_system_prompt.NewFieldDefaultsTests`
 
-  def _key(meeting_object_id: str, device_id: str, caption_id: str) -> str:
-      return f"interim:{meeting_object_id}:{device_id}:{caption_id}"
+## Phase B — Serializer field + cross-field validation (test-first)
 
-  def set_interim(meeting_object_id: str, device_id: str, caption_id: str,
-                   speaker_name: str | None, text: str) -> None:
-      payload = {
-          "speaker_name": speaker_name,
-          "text": text,
-          "last_change": time.time(),
-          "meeting_object_id": meeting_object_id,
-      }
-      get_client().set(_key(meeting_object_id, device_id, caption_id),
-                        json.dumps(payload), ex=6 * 60 * 60)
+- [x] B1. Write the failing tests:
+  file: `meet_bot/bots/test_system_prompt.py` (add a class)
+```python
+from bots.serializers import JoinRequestSerializer
 
-  def clear_interim(meeting_object_id: str, device_id: str, caption_id: str) -> None:
-      get_client().delete(_key(meeting_object_id, device_id, caption_id))
 
-  def scan_interim(meeting_object_id: str) -> list[dict]:
-      client = get_client()
-      out = []
-      for key in client.scan_iter(match=f"interim:{meeting_object_id}:*"):
-          raw = client.get(key)
-          if not raw:
-              continue
-          data = json.loads(raw)
-          _, mid, device_id, caption_id = key.split(":", 3)
-          data.update({"device_id": device_id, "caption_id": caption_id, "_key": key})
-          out.append(data)
-      return out
-  ```
-- [ ] J3. In `ClosedCaptionManager.upsert_caption` (same file fixed in I2), branch on `is_final`:
-  ```python
-  from bots.bot_controller.interim_cache import set_interim, clear_interim
+class JoinSerializerSystemPromptTests(TestCase):
+    def test_defaults_to_empty_when_omitted(self):
+        s = JoinRequestSerializer(data={"meeting_url": "https://meet.google.com/a"})
+        self.assertTrue(s.is_valid(), s.errors)
+        self.assertEqual(s.validated_data["system_prompt"], "")
 
-  def upsert_caption(self, event: dict) -> None:
-      meeting_object_id = self.meeting.object_id  # adjust attribute name to match your class
-      if not event["is_final"]:
-          set_interim(meeting_object_id, event["device_id"], event["caption_id"],
-                      event.get("speaker_name"), event["text"])
-          return  # do NOT touch Postgres for non-final events
-      clear_interim(meeting_object_id, event["device_id"], event["caption_id"])
-      # ...existing code that queues/writes the final event to TranscriptStore stays here...
-  ```
-  Adjust attribute/method names to match the actual class found in I2 — this snippet shows the
-  branch, not a verbatim drop-in.
-- [ ] J4. Add tests in `test_caption_manager.py`:
-  `test_non_final_event_does_not_write_utterance` (call `upsert_caption` with `is_final=False`,
-  `manager.process()`, assert `Utterance.objects.count() == 0`, assert
-  `interim_cache.scan_interim(meeting.object_id)` returns one entry with the right text — use
-  `fakeredis` or monkeypatch `interim_cache.get_client` in tests, don't require a real Redis).
-  `test_final_event_writes_utterance_and_clears_cache` (same, then `is_final=True`, assert one
-  `Utterance` row and `scan_interim(...) == []`).
-  Verify: `venv/bin/python meet_bot/manage.py test bots.test_caption_manager`
+    def test_accepted_with_can_speak_true(self):
+        s = JoinRequestSerializer(data={"meeting_url": "https://meet.google.com/a",
+                                        "can_speak": True, "system_prompt": "Host the standup."})
+        self.assertTrue(s.is_valid(), s.errors)
+        self.assertEqual(s.validated_data["system_prompt"], "Host the standup.")
 
-## Group K — Flush on shutdown + crash-recovery management command
+    def test_rejected_when_can_speak_false(self):
+        s = JoinRequestSerializer(data={"meeting_url": "https://meet.google.com/a",
+                                        "system_prompt": "hi"})   # can_speak defaults False
+        self.assertFalse(s.is_valid())
 
-- [ ] K1. In `meet_bot/bots/bot_controller/bot_controller.py`, find the method that stops the bot
-  cleanly (grep: `grep -n "def stop\|def cleanup\|def shutdown" meet_bot/bots/bot_controller/bot_controller.py`).
-  Before it closes/ends the meeting, add:
-  ```python
-  for event in self.tracker.flush():
-      self.manager.upsert_caption(event)
-  self.manager.process()
-  ```
-  This forces every still-open per-speaker line to `is_final=True`, which (per Group J) writes it
-  to Postgres and clears its Redis key — so a clean shutdown always leaves Redis empty for that
-  meeting.
-- [ ] K2. Create `meet_bot/bots/management/commands/recover_interim_captions.py`:
-  ```python
-  from collections import defaultdict
-  from django.core.management.base import BaseCommand
-  from bots.models import Meeting  # adjust import path to match actual app layout
-  from bots.bot_controller.interim_cache import scan_interim, get_client
-  from bots.bot_controller.caption_manager import ClosedCaptionManager  # adjust import
-  from bots.bot_controller.transcript_store import TranscriptStore  # adjust import
+    def test_rejected_when_too_long(self):
+        s = JoinRequestSerializer(data={"meeting_url": "https://meet.google.com/a",
+                                        "can_speak": True, "system_prompt": "x" * 2001})
+        self.assertFalse(s.is_valid())
+```
+  Verify (must FAIL): `venv/bin/python meet_bot/manage.py test bots.test_system_prompt.JoinSerializerSystemPromptTests`
 
-  class Command(BaseCommand):
-      help = "Force-writes any leftover Redis interim captions to Postgres (crash recovery)."
+- [x] B2. Add the field + cross-field `validate`:
+  file: `meet_bot/bots/serializers.py` (in `JoinRequestSerializer`, after `can_speak`)
+```python
+    system_prompt = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=2000
+    )
 
-      def add_arguments(self, parser):
-          parser.add_argument("--meeting", required=True, help="Meeting object_id")
+    def validate(self, data):
+        if data.get("system_prompt") and not data.get("can_speak"):
+            raise serializers.ValidationError(
+                "system_prompt is only allowed when can_speak is true."
+            )
+        return data
+```
+  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_system_prompt.JoinSerializerSystemPromptTests`
 
-      def handle(self, *args, **options):
-          meeting_object_id = options["meeting"]
-          meeting = Meeting.objects.get(object_id=meeting_object_id)
-          store = TranscriptStore(meeting)
-          manager = ClosedCaptionManager(store.save_utterance)
+## Phase C — Thread `system_prompt` onto the created Bot (test-first)
 
-          leftovers = scan_interim(meeting_object_id)
-          by_speaker = defaultdict(list)
-          for row in leftovers:
-              by_speaker[row["device_id"]].append(row)
+- [x] C1. Write the failing tests (mirror P17's `can_speak` threading):
+  file: `meet_bot/bots/test_system_prompt.py` (add classes)
+```python
+from unittest import mock
+from rest_framework.test import APITestCase
+from bots.bot_controller.bot_controller import elect_and_create_bot
+from bots.test_auth_helpers import authenticate
 
-          recovered = 0
-          for device_id, rows in by_speaker.items():
-              rows.sort(key=lambda r: int(r["caption_id"]))
-              for row in rows:
-                  manager.upsert_caption({
-                      "device_id": device_id,
-                      "caption_id": row["caption_id"],
-                      "speaker_name": row["speaker_name"],
-                      "text": row["text"],
-                      "is_final": True,
-                  })
-                  recovered += 1
-          manager.process()
 
-          client = get_client()
-          for row in leftovers:
-              client.delete(row["_key"])
+class ElectStoresSystemPromptTests(TestCase):
+    def test_elect_stores_prompt(self):
+        bot = elect_and_create_bot("https://meet.google.com/c1", "B", can_speak=True,
+                                   system_prompt="Be helpful.")
+        self.assertEqual(bot.system_prompt, "Be helpful.")
 
-          self.stdout.write(self.style.SUCCESS(
-              f"Recovered {recovered} leftover caption(s) for meeting {meeting_object_id}."))
-  ```
-  Adjust the three import paths at the top to whatever I2 found the real classes to be.
-- [ ] K3. Add a test for K2 in a new `meet_bot/bots/test_recover_interim_captions.py`: seed two
-  fake interim Redis entries for the same `device_id` with `caption_id` "1" and "2" out of order,
-  run the command via Django's `call_command`, assert two `Utterance` rows exist in caption_id
-  order and Redis is empty afterward (mock/monkeypatch the redis client the same way as J4).
-  Verify: `venv/bin/python meet_bot/manage.py test bots.test_recover_interim_captions`
 
-## Group L — Verify & close (all of P6.6, including I–K)
+class JoinViewSystemPromptTests(APITestCase):
+    def setUp(self):
+        authenticate(self.client)
 
-- [ ] L1. Run the whole suite and the system check.
+    @mock.patch("bots.views.spawn_bot_process")
+    def test_join_persists_prompt(self, _mock_spawn):
+        from bots.models import Bot
+        r = self.client.post("/api/bots/join/", {
+            "meeting_url": "https://meet.google.com/c2", "can_speak": True,
+            "system_prompt": "Kick off the retro.",
+        }, format="json")
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(Bot.objects.get(object_id=r.json()["object_id"]).system_prompt,
+                         "Kick off the retro.")
+
+    @mock.patch("bots.views.spawn_bot_process")
+    def test_join_rejects_prompt_without_can_speak(self, _mock_spawn):
+        r = self.client.post("/api/bots/join/", {
+            "meeting_url": "https://meet.google.com/c3", "system_prompt": "hi",
+        }, format="json")
+        self.assertEqual(r.status_code, 400)
+```
+  Verify (must FAIL): `venv/bin/python meet_bot/manage.py test bots.test_system_prompt.ElectStoresSystemPromptTests bots.test_system_prompt.JoinViewSystemPromptTests`
+
+- [x] C2. Add the parameter to `elect_and_create_bot`:
+  file: `meet_bot/bots/bot_controller/bot_controller.py`
+```python
+def elect_and_create_bot(meeting_url: str, name: str = "Meet Bot",
+                         can_speak: bool = False, system_prompt: str = "") -> Bot:
+    # ... unchanged (get_or_create meeting, compute role) ...
+    bot = Bot.objects.create(
+        meeting=meeting, name=name, role=role, can_speak=can_speak,
+        system_prompt=system_prompt, last_heartbeat=timezone.now(),
+    )
+    # ... unchanged (logger, return bot) ...
+```
+- [x] C3. Pass it from the join view:
+  file: `meet_bot/bots/views.py` (in `BotViewSet.join`, the `elect_and_create_bot` call)
+```python
+        bot = elect_and_create_bot(
+            data["meeting_url"], data["name"],
+            can_speak=data["can_speak"], system_prompt=data["system_prompt"],
+        )
+```
+  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_system_prompt.ElectStoresSystemPromptTests bots.test_system_prompt.JoinViewSystemPromptTests`
+
+## Phase D — Prepend the system entry to EVERY turn's context (test-first)
+
+- [x] D1. Write the failing tests (no DB needed — every DB call is mocked; `meeting` is a Mock):
+  file: `meet_bot/bots/test_system_prompt.py` (add a class)
+```python
+from django.test import SimpleTestCase
+from bots.bot_controller import ai_responder
+
+P = "bots.bot_controller.ai_responder."
+
+
+class ContextSystemEntryTests(SimpleTestCase):
+    def _run_with(self, system_prompt):
+        with mock.patch(P + "turn_boundary_reached", return_value=True), \
+             mock.patch(P + "claim_turn", return_value=True), \
+             mock.patch(P + "build_context", return_value=[{"speaker": "Alice", "text": "hi"}]), \
+             mock.patch(P + "get_response_provider") as get_ai, \
+             mock.patch(P + "get_tts_provider") as get_tts, \
+             mock.patch(P + "play_wav_into_meeting"):
+            get_ai.return_value.generate_reply.return_value = "ok"
+            get_tts.return_value.synthesize.return_value = b"WAV"
+            r = ai_responder.AIResponder(meeting=mock.Mock(), bot_identity="A",
+                                         bot_display_name="A", audio_injector=mock.Mock(),
+                                         system_prompt=system_prompt)
+            r.run_once()
+            return get_ai.return_value.generate_reply.call_args.args[0]
+
+    def test_system_prompt_is_prepended(self):
+        ctx = self._run_with("Be brief.")
+        self.assertEqual(ctx[0], {"speaker": "system", "text": "Be brief."})
+        self.assertEqual(ctx[1], {"speaker": "Alice", "text": "hi"})
+
+    def test_no_prompt_means_no_system_entry(self):
+        ctx = self._run_with("")
+        self.assertEqual(ctx[0], {"speaker": "Alice", "text": "hi"})
+```
+  Verify (must FAIL — `AIResponder` has no `system_prompt` param yet):
+  `venv/bin/python meet_bot/manage.py test bots.test_system_prompt.ContextSystemEntryTests`
+
+- [x] D2. Add `system_prompt` to `AIResponder.__init__`, prepend it in `run_once`, and pass it
+  from `BotController`:
+  file: `meet_bot/bots/bot_controller/ai_responder.py` (`__init__` signature + body)
+```python
+    def __init__(self, meeting, bot_identity, bot_display_name, audio_injector,
+                 poll_seconds: float = 2.0, system_prompt: str = "") -> None:
+        self.meeting = meeting
+        self.bot_identity = bot_identity
+        self.bot_display_name = bot_display_name
+        self.audio_injector = audio_injector
+        self.poll_seconds = poll_seconds
+        self.system_prompt = system_prompt
+        self._stop = threading.Event()
+        self._thread = None
+```
+  file: `meet_bot/bots/bot_controller/ai_responder.py` (inside `run_once`, replace the
+  `context = build_context(...)` line)
+```python
+            context = build_context(self.meeting)
+            if self.system_prompt:
+                context = [{"speaker": "system", "text": self.system_prompt}] + context
+```
+  file: `meet_bot/bots/bot_controller/bot_controller.py` (the P17 guard — add one kwarg)
+```python
+                if self.bot.can_speak and self.enable_media and self._audio is not None:
+                    register_self_participant(self.meeting, self.bot.name)
+                    self._ai_responder = AIResponder(
+                        meeting=self.meeting, bot_identity=self.bot.object_id,
+                        bot_display_name=self.bot.name, audio_injector=self._audio,
+                        poll_seconds=self.poll_seconds, system_prompt=self.bot.system_prompt,
+                    )
+                    self._ai_responder.start()
+```
+  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_system_prompt.ContextSystemEntryTests`
+
+## Phase E — The atomic `opening_done` claim, in isolation (test-first)
+
+- [x] E1. Write the failing test: two sequential claims on the same meeting — first wins, second
+  does not (a DB-row test, no threads):
+  file: `meet_bot/bots/test_system_prompt.py` (add a class)
+```python
+from bots.models import Meeting
+from bots.bot_controller.ai_responder import AIResponder
+
+
+class OpeningClaimTests(TestCase):
+    def _responder(self, meeting, ident):
+        return AIResponder(meeting=meeting, bot_identity=ident, bot_display_name=ident,
+                           audio_injector=mock.Mock(), system_prompt="open")
+
+    def test_only_first_claim_wins(self):
+        m = Meeting.objects.create(meeting_url="https://meet.google.com/e1")
+        self.assertTrue(self._responder(m, "A")._claim_opening())
+        self.assertFalse(self._responder(m, "B")._claim_opening())
+        m.refresh_from_db()
+        self.assertTrue(m.opening_done)
+```
+  Verify (must FAIL — `_claim_opening` doesn't exist): `venv/bin/python meet_bot/manage.py test bots.test_system_prompt.OpeningClaimTests`
+
+- [x] E2. Implement the atomic claim method (mirrors `turn_taking.claim_turn`'s idiom):
+  file: `meet_bot/bots/bot_controller/ai_responder.py` (add a method to `AIResponder`; ensure
+  `from bots.models import Meeting` is imported at the top — the module already imports
+  `Participant`, so extend that import to `from bots.models import Participant, Meeting`)
+```python
+    def _claim_opening(self) -> bool:
+        """Atomically claim the one-time proactive opening. True for exactly one bot."""
+        claimed = Meeting.objects.filter(
+            pk=self.meeting.pk, opening_done=False
+        ).update(opening_done=True)
+        return claimed == 1
+```
+  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_system_prompt.OpeningClaimTests`
+
+## Phase F — The proactive opening step (test-first)
+
+- [x] F1. Write the failing tests: with a prompt + claim available, the opening speaks once and
+  does NOT consult `turn_boundary_reached`; with no prompt, nothing happens (P16 regression):
+  file: `meet_bot/bots/test_system_prompt.py` (add a class)
+```python
+class ProactiveOpeningTests(TestCase):
+    def _responder(self, meeting, system_prompt):
+        return AIResponder(meeting=meeting, bot_identity="A", bot_display_name="A",
+                           audio_injector=mock.Mock(), system_prompt=system_prompt)
+
+    @mock.patch(P + "play_wav_into_meeting")
+    @mock.patch(P + "get_tts_provider")
+    @mock.patch(P + "get_response_provider")
+    @mock.patch(P + "turn_boundary_reached")
+    def test_opening_speaks_once_from_prompt_only(self, boundary, get_ai, get_tts, play):
+        get_ai.return_value.generate_reply.return_value = "Hello, I'll host today."
+        get_tts.return_value.synthesize.return_value = b"WAV"
+        m = Meeting.objects.create(meeting_url="https://meet.google.com/f1")
+        self._responder(m, "Host the meeting.")._open_if_configured()
+        ctx = get_ai.return_value.generate_reply.call_args.args[0]
+        self.assertEqual(ctx, [{"speaker": "system", "text": "Host the meeting."}])  # prompt only
+        play.assert_called_once()
+        boundary.assert_not_called()                     # opening BYPASSES turn-taking
+
+    @mock.patch(P + "play_wav_into_meeting")
+    @mock.patch(P + "get_response_provider")
+    def test_no_prompt_means_no_opening(self, get_ai, play):
+        m = Meeting.objects.create(meeting_url="https://meet.google.com/f2")
+        self._responder(m, "")._open_if_configured()
+        get_ai.assert_not_called()
+        play.assert_not_called()
+```
+  Verify (must FAIL — `_open_if_configured` doesn't exist): `venv/bin/python meet_bot/manage.py test bots.test_system_prompt.ProactiveOpeningTests`
+
+- [x] F2. Implement the opening step and call it ONCE when the thread starts:
+  file: `meet_bot/bots/bot_controller/ai_responder.py` (add a method to `AIResponder`)
+```python
+    def _open_if_configured(self) -> None:
+        """Speak a one-time opening built from the system prompt, if set and we win the claim.
+
+        Bypasses turn_boundary_reached/claim_turn (there is no human turn yet). The separate
+        opening_done claim means only one conversational bot opens, and it can't double-fire
+        with the normal per-turn loop.
+        """
+        if not self.system_prompt:
+            return
+        if not self._claim_opening():
+            return
+        try:
+            context = [{"speaker": "system", "text": self.system_prompt}]
+            reply = get_response_provider().generate_reply(context)
+            if not (reply or "").strip():
+                return
+            wav = get_tts_provider().synthesize(reply)
+            play_wav_into_meeting(self.audio_injector, wav)
+        except Exception:
+            logger.exception("AI opening failed for %s; staying silent", self.bot_identity)
+```
+  file: `meet_bot/bots/bot_controller/ai_responder.py` (in `_loop`, run the opening once BEFORE
+  the while loop)
+```python
+    def _loop(self) -> None:
+        self._open_if_configured()          # one-time proactive opening (P18)
+        while not self._stop.is_set():
+            try:
+                self.run_once()
+            except Exception:
+                logger.exception("AI responder cycle crashed for %s", self.bot_identity)
+            self._stop.wait(self.poll_seconds)
+```
+  Verify (must PASS): `venv/bin/python meet_bot/manage.py test bots.test_system_prompt.ProactiveOpeningTests`
+
+## Phase G — Two conversational bots → only one opens (through the real opening path)
+
+- [x] G1. Write the test that exercises the atomic claim through `_open_if_configured` (not the
+  raw DB update): two responders on the same meeting both try to open; exactly one speaks:
+  file: `meet_bot/bots/test_system_prompt.py` (add a class)
+```python
+class TwoBotsOpeningTests(TestCase):
+    @mock.patch(P + "play_wav_into_meeting")
+    @mock.patch(P + "get_tts_provider")
+    @mock.patch(P + "get_response_provider")
+    def test_only_one_of_two_opens(self, get_ai, get_tts, play):
+        get_ai.return_value.generate_reply.return_value = "Hi"
+        get_tts.return_value.synthesize.return_value = b"WAV"
+        m = Meeting.objects.create(meeting_url="https://meet.google.com/g1")
+
+        def bot(ident):
+            return AIResponder(meeting=m, bot_identity=ident, bot_display_name=ident,
+                               audio_injector=mock.Mock(), system_prompt="open")
+        bot("A")._open_if_configured()
+        bot("B")._open_if_configured()
+        self.assertEqual(play.call_count, 1)   # exactly one bot actually spoke the opening
+```
+  Verify (must PASS after F2): `venv/bin/python meet_bot/manage.py test bots.test_system_prompt.TwoBotsOpeningTests`
+
+## Phase H — Full offline verification (no API keys, no meeting)
+
+- [x] H1. Whole suite + system check green (confirm existing P16 `test_ai_responder` tests still
+  pass — the new `system_prompt` param defaults to `""`, so they are unaffected):
   Verify: `venv/bin/python meet_bot/manage.py test bots && venv/bin/python meet_bot/manage.py check`
-- [ ] L2. Manual smoke test with a real Redis running (`redis-server` or
-  `docker run -p 6379:6379 redis` locally): run a real/staged meeting, speak, confirm via
-  `redis-cli keys "interim:*"` that a key appears while talking and disappears once the line goes
-  final; confirm `Utterance` table only ever gains ONE row per spoken line.
-- [ ] L3. Kill the bot process mid-sentence (no clean shutdown), confirm the Redis key for that
-  in-progress line is still present, then run
-  `venv/bin/python meet_bot/manage.py recover_interim_captions --meeting <object_id>` and confirm
-  the missing Utterance row appears and the Redis key is gone.
-- [ ] L4. Flip P6.6 from `[~]` to `[x]` in `ALL_TASKS.md` (change only the P6.6 checkbox).
-  Verify: `grep -n "P6.6" ALL_TASKS.md` shows `### [x] P6.6`.
+
+## Phase I — LIVE milestone
+
+- [ ] I1. Rebuild if using Docker: `docker compose up -d --build app`.
+- [ ] I2. (a) Create a speaking bot WITH a prompt and admit it — do NOT speak first:
+  `curl -X POST https://localhost/api/bots/join/ -k -H "Authorization: Token YOUR_TOKEN" -H "Content-Type: application/json" -d '{"meeting_url":"https://meet.google.com/your-code","name":"Host Bot","can_speak":true,"system_prompt":"You are hosting a standup. Greet everyone and ask for the first update.","max_seconds":300}'`
+  Verify (BY EAR): right after joining, the bot introduces itself / opens the meeting once,
+  unprompted.
+- [ ] I3. (b) Create a speaking bot with NO `system_prompt` (`"can_speak":true` only), admit it.
+  Verify: it stays silent until YOU speak, then replies — identical to P16.
+- [ ] I4. (c) Try to create a bot with a prompt but no speech permission:
+  `curl -X POST https://localhost/api/bots/join/ -k -H "Authorization: Token YOUR_TOKEN" -H "Content-Type: application/json" -d '{"meeting_url":"https://meet.google.com/your-code","system_prompt":"hi"}'`
+  Verify: HTTP 400 (rejected).
+- [ ] I5. The "only ONE of two conversational bots opens" behaviour is impractical to confirm
+  cleanly by ear (timing/overlap), so it is covered by the automated test in **Phase G**
+  (`TwoBotsOpeningTests`) rather than a live check — that is the proof for that acceptance point.
+- [ ] I6. When H1 is green and I2–I4 behave, P18's acceptance is met — leave the `[x]` mark to
+  your normal workflow.md close-out.
+
+---
+
+## One deviation you should know about
+None from the backlog plan itself. Just a small clarification the plan left implicit: the
+proactive opening is triggered by calling `self._open_if_configured()` once at the top of the
+responder's `_loop` (i.e. as soon as `AIResponder.start()` spawns the thread) — that is the
+"right after start()" hook. The opening uses the SEPARATE `opening_done` claim, never
+`claim_turn`, so it cannot double-fire with the normal turn loop even though both live in the
+same thread.

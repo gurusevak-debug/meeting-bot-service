@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 @transaction.atomic
-def elect_and_create_bot(meeting_url: str, name: str = "Meet Bot", can_speak: bool = False) -> Bot:
+def elect_and_create_bot(meeting_url: str, name: str = "Meet Bot", can_speak: bool = False, system_prompt: str = "") -> Bot:
     """
     Find (or start) the active meeting for this URL and create a bot with the right role.
 
@@ -35,7 +35,7 @@ def elect_and_create_bot(meeting_url: str, name: str = "Meet Bot", can_speak: bo
     # Stamp an initial heartbeat so this freshly-created bot counts as "alive" right away.
     bot = Bot.objects.create(
         meeting=meeting, name=name, role=role, can_speak=can_speak,
-        last_heartbeat=timezone.now(),
+        system_prompt=system_prompt, last_heartbeat=timezone.now(),
     )
     logger.info("Created %s bot %s for meeting %s", role, bot.object_id, meeting.object_id)
     return bot
@@ -100,7 +100,7 @@ class BotController:
                 self._ai_responder = AIResponder(
                     meeting=self.meeting, bot_identity=self.bot.object_id,
                     bot_display_name=self.bot.name, audio_injector=self._audio,
-                    poll_seconds=self.poll_seconds,
+                    poll_seconds=self.poll_seconds, system_prompt=self.bot.system_prompt,
                 )
                 self._ai_responder.start()
 

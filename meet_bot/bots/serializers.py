@@ -62,7 +62,19 @@ class JoinRequestSerializer(serializers.Serializer):
     )
     can_speak = serializers.BooleanField(required=False, default=False)
 
+    system_prompt = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=2000
+    )
+
+    def validate(self, data):
+        if data.get("system_prompt") and not data.get("can_speak"):
+            raise serializers.ValidationError(
+                "system_prompt is only allowed when can_speak is true."
+            )
+        return data
+
     def validate_meeting_url(self, value):
         if "meet.google.com" not in value:
             raise serializers.ValidationError("Only Google Meet URLs are supported.")
         return value
+    

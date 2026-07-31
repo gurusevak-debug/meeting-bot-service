@@ -22,3 +22,17 @@ class TTSProvider(ABC):
     @abstractmethod
     def synthesize(self, text: str) -> bytes:
         ...
+
+class TTSTransientError(Exception):
+    """Provider failed in a way worth trying the NEXT provider (429/5xx/timeout/auth)."""
+
+
+class TTSFatalError(Exception):
+    """The request itself is bad (400/413/422) — every provider rejects it. Don't fall through."""
+
+
+def raise_tts_http_error(provider: str, status: int, detail: str = "") -> None:
+    """Map an HTTP status from a TTS backend to transient vs fatal."""
+    if status in (400, 413, 422):
+        raise TTSFatalError(f"{provider} bad request {status}: {detail[:200]}")
+    raise TTSTransientError(f"{provider} error {status}: {detail[:200]}")

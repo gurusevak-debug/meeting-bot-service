@@ -55,6 +55,14 @@ GEMINI_TTS_VOICE = env("GEMINI_TTS_VOICE", default="Kore")
 # ---- Turn-taking (P15) ----
 TURN_SILENCE_SECONDS = env.float("TURN_SILENCE_SECONDS", default=2.0)
 
+# ---- TTS fallback chain (P19) ----
+TTS_FALLBACK_PROVIDERS = env.list("TTS_FALLBACK_PROVIDERS", default=[])
+OPENAI_API_KEY = env("OPENAI_API_KEY", default="")
+OPENAI_TTS_MODEL = env("OPENAI_TTS_MODEL", default="gpt-4o-mini-tts")
+OPENAI_TTS_VOICE = env("OPENAI_TTS_VOICE", default="alloy")
+DEEPGRAM_API_KEY = env("DEEPGRAM_API_KEY", default="")
+DEEPGRAM_TTS_MODEL = env("DEEPGRAM_TTS_MODEL", default="aura-2-thalia-en")
+
 # Application definition
 
 INSTALLED_APPS = [

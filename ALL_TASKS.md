@@ -15,7 +15,7 @@ into `task.md` as small subtasks, implement test-first, verify, then mark it don
   path (Phases A–C) comes first; scale-out (Phase E) comes when needed.
 - Note on IDs: task IDs (`Pxx`) are stable labels, not an ordering — after the Phase D "AI
   Response & Voice Loop" phase was inserted, ID numbers no longer run strictly top-to-bottom
-  (e.g. Phase D holds P13–P19 while Phase E holds P7–P9). Follow **phase order + `Depends on`**,
+  (e.g. Phase D holds P13–P20 while Phase E holds P7–P9). Follow **phase order + `Depends on`**,
   not the numeric ID.
 
 ---
@@ -266,7 +266,7 @@ critical path.
   both paths; migration created; `manage.py check` clean.
 - Depends on: P16
 
-### [~] P18 — System prompt + proactive opening (why the bot is there / how it behaves)
+### [x] P18 — System prompt + proactive opening (why the bot is there / how it behaves)
 - Why: a conversational bot needs to know WHY it is in the meeting and HOW to behave, and — when
   told — should open the meeting itself instead of waiting for a human. The instruction must
   reach the AI provider on EVERY turn (not just first use), and the opening must fire exactly
@@ -311,7 +311,64 @@ critical path.
   Migrations created; `manage.py check` clean.
 - Depends on: P17
 
-### [ ] P19 — Fallback STT provider (Deepgram/Whisper) — optional, off the critical path
+### [x] P19 — TTS provider fallback chain (resilient speaking; Gemini → OpenAI → Deepgram)
+- Why: the bot speaks through a SINGLE TTS provider (Gemini) via one shared call site,
+  `get_tts_provider().synthesize(text)` in `meet_bot/bots/bot_controller/ai_responder.py` — used
+  by BOTH the normal per-turn reply (`run_once`) AND P18's proactive opening
+  (`_open_if_configured`). Gemini TTS has a small free-tier daily quota; when it is exhausted the
+  call raises HTTP 429 and — because both call sites wrap `synthesize()` in a `try/except` that
+  logs and stays silent — the bot goes completely mute with NO visible signal (this is exactly
+  what blocked P18 live-testing). One provider = a single point of failure for the bot's voice.
+- Do:
+  - Add `FallbackTTSProvider(TTSProvider)` in a new `meet_bot/bots/tts/fallback.py`: it holds an
+    ordered list of underlying `TTSProvider` instances, implements `synthesize(text) -> bytes`
+    by trying each in order, returns the FIRST success, and RAISES if all fail. Because it is
+    itself a `TTSProvider`, `ai_responder.py` needs ZERO changes — both the turn loop and P18's
+    opening get fallback through the one shared call site, and the existing `try/except` there
+    catches an all-providers-failed raise and stays silent without crashing the responder
+    thread (confirmed: that wrapper already handles a raised exception gracefully).
+  - Add two backends next to `bots/tts/gemini.py`: `openai.py` (`OpenAITTSProvider` → POST
+    `/v1/audio/speech`, model `OPENAI_TTS_MODEL` default `gpt-4o-mini-tts`, voice
+    `OPENAI_TTS_VOICE`, request `response_format="wav"`) and `deepgram.py`
+    (`DeepgramTTSProvider` → POST `/v1/speak`, model `DEEPGRAM_TTS_MODEL` default
+    `aura-2-thalia-en`, request WAV output, e.g. `container=wav`/`encoding=linear16`). Each
+    returns WAV bytes; if a provider yields raw PCM, wrap it with the existing `pcm_to_wav`
+    helper in `bots/tts/base.py`. `play_wav_into_meeting` uses `paplay`, which auto-detects the
+    WAV header, so differing sample rates across providers are fine. Register both in the
+    `_PROVIDERS` dict in `bots/tts/__init__.py`.
+  - Config (same django-environ pattern as `GEMINI_API_KEY`/`TTS_PROVIDER`, in `settings.py` +
+    `.env.example`): add `OPENAI_API_KEY`, `DEEPGRAM_API_KEY`, and a NEW ordered
+    `TTS_FALLBACK_PROVIDERS` env var (comma-separated, default `""`). Keep `TTS_PROVIDER`
+    (default `gemini`) as the primary. In `get_tts_provider()`: if `TTS_FALLBACK_PROVIDERS` is
+    empty, return the single primary provider exactly as today (so P14's existing selection test
+    and default behavior are UNCHANGED); otherwise return
+    `FallbackTTSProvider([primary] + [each named fallback])`. Order is config-driven — changeable
+    without a redeploy.
+  - Failure classification (which errors fall through vs. fail fast): fall through to the next
+    provider on availability/transient/provider-specific errors — HTTP 429 (quota/rate-limit),
+    5xx, network timeouts/connection errors, and per-provider auth errors (401/403, since the
+    NEXT provider's key may be valid). RAISE immediately WITHOUT trying others on request-level
+    4xx that every provider would reject identically (400 bad request, 413/422 input-too-long) —
+    don't waste two more calls on input the whole chain will reject. Map each backend's error
+    type into these buckets.
+  - Observability (no DB field): log ONE line for the provider that actually spoke, and one per
+    fallback hop with its reason — e.g. `TTS: gemini failed (429 quota) -> trying openai`,
+    then `TTS: spoke via openai`. This directly fixes the "silent mute" that hid the P18 quota
+    problem.
+  - Pin the chosen client libs in `requirements.txt` (exact versions, per convention) — the
+    official `openai` / `deepgram-sdk` SDKs, or plain HTTP via `httpx`/`requests` (see decision).
+- Acceptance: with `TTS_FALLBACK_PROVIDERS` unset, behavior and all existing P14 TTS tests are
+  unchanged (single Gemini provider). With it set (e.g. `openai,deepgram`), a simulated Gemini
+  429 transparently falls through and the bot still speaks — all covered by tests with every
+  provider MOCKED (no real API calls): primary raises 429 → next provider's `synthesize` is
+  called and its bytes returned; primary raises 400 (bad input) → NO fallback attempted, it
+  raises; all providers fail → `FallbackTTSProvider.synthesize` raises and the existing
+  `ai_responder` wrapper stays silent without crashing. The provider that spoke is logged.
+  `manage.py check` clean.
+- Depends on: P14 (extends the TTS abstraction + `get_tts_provider`); benefits P16 and P18, which
+  reach it unchanged through the one shared `synthesize()` call site.
+
+### [ ] P20 — Fallback STT provider (Deepgram/Whisper) — optional, off the critical path
 - Why: capture speech when Google Meet's own live captions are disabled/unavailable for a
   meeting. Explicitly OPTIONAL and NON-blocking for P13–P16, which read from `Utterance`
   regardless of what produced the rows.

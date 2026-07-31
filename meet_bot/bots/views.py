@@ -172,7 +172,10 @@ class BotViewSet(viewsets.ReadOnlyModelViewSet):
         # 2) Create the bot row (role election). Lazy import keeps Selenium out of the
         #    read-only API's startup path.
         from bots.bot_controller.bot_controller import elect_and_create_bot
-        bot = elect_and_create_bot(data["meeting_url"], data["name"], can_speak=data["can_speak"])
+        bot = elect_and_create_bot(
+            data["meeting_url"], data["name"],
+            can_speak=data["can_speak"], system_prompt=data["system_prompt"],
+        )
 
         # 3) Start the bot in its own background process.
         spawn_bot_process(bot, data["max_seconds"])

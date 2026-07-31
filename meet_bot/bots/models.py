@@ -33,6 +33,8 @@ class Meeting(models.Model):
     active_responder_turn = models.BigIntegerField(default=0)
     active_responder = models.CharField(max_length=32, blank=True, default="")
 
+    opening_done = models.BooleanField(default=False)
+
     def save(self, *args, **kwargs) -> None:
         if not self.object_id:
             self.object_id = generate_object_id(self.OBJECT_ID_PREFIX)
@@ -87,6 +89,7 @@ class Bot(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     can_speak = models.BooleanField(default=False)
+    system_prompt = models.TextField(blank=True, default="")
 
     def save(self, *args, **kwargs) -> None:
         if not self.object_id:
