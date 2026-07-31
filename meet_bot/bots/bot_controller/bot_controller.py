@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 @transaction.atomic
-def elect_and_create_bot(meeting_url: str, name: str = "Meet Bot") -> Bot:
+def elect_and_create_bot(meeting_url: str, name: str = "Meet Bot", can_speak: bool = False) -> Bot:
     """
     Find (or start) the active meeting for this URL and create a bot with the right role.
 
@@ -34,7 +34,8 @@ def elect_and_create_bot(meeting_url: str, name: str = "Meet Bot") -> Bot:
     role = Bot.Role.LISTENER if meeting.has_active_transcriber() else Bot.Role.TRANSCRIBER
     # Stamp an initial heartbeat so this freshly-created bot counts as "alive" right away.
     bot = Bot.objects.create(
-        meeting=meeting, name=name, role=role, last_heartbeat=timezone.now()
+        meeting=meeting, name=name, role=role, can_speak=can_speak,
+        last_heartbeat=timezone.now(),
     )
     logger.info("Created %s bot %s for meeting %s", role, bot.object_id, meeting.object_id)
     return bot
@@ -94,7 +95,7 @@ class BotController:
             # Only when media is enabled AND we actually have an audio path to speak through —
             # otherwise the bot can't talk anyway, and we must not spin a DB-polling thread
             # (e.g. in unit tests with enable_media=False, which would lock the test SQLite DB).
-            if self.enable_media and self._audio is not None:
+            if self.bot.can_speak and self.enable_media and self._audio is not None:
                 register_self_participant(self.meeting, self.bot.name)
                 self._ai_responder = AIResponder(
                     meeting=self.meeting, bot_identity=self.bot.object_id,

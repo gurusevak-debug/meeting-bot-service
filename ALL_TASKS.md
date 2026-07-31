@@ -170,7 +170,7 @@ separate speech-to-text step on the primary AI-response path — the transcript 
 available for free from Meet's own captions in `Utterance`, and multiple bots may run
 concurrently (one per meeting, or several in one meeting), so per-bot STT would multiply
 compute cost/latency for no benefit. The AI pipeline reads directly from `Utterance`; the
-Deepgram/Whisper STT task (P17) is only an OPTIONAL fallback transcript source, off the
+Deepgram/Whisper STT task (P19) is only an OPTIONAL fallback transcript source, off the
 critical path.
 
 ### [x] P13 — AI response provider abstraction
@@ -219,7 +219,7 @@ critical path.
   thresholds are configurable; tested.
 - Depends on: P6.6
 
-### [~] P16 — End-to-end AI voice-loop orchestration
+### [x] P16 — End-to-end AI voice-loop orchestration
 - Why: the pieces above are only useful wired together, per active bot/meeting, with
   conversation state maintained across turns.
 - Do: wire it together — P15 decides a response window is open, P13 is invoked with recent
@@ -238,7 +238,7 @@ critical path.
   scenario.
 - Depends on: P13, P14, P15
 
-### [ ] P17 — Talk-permission gate (opt-in speaking; transcript-only by default)
+### [x] P17 — Talk-permission gate (opt-in speaking; transcript-only by default)
 - Why: every bot from `POST /api/bots/join/` currently starts the full AI voice loop
   unconditionally — `BotController.run()` starts `AIResponder` whenever media is enabled, so a
   freshly-created bot can always speak. There is no way to create a transcript-only bot, and
@@ -266,7 +266,7 @@ critical path.
   both paths; migration created; `manage.py check` clean.
 - Depends on: P16
 
-### [ ] P18 — System prompt + proactive opening (why the bot is there / how it behaves)
+### [~] P18 — System prompt + proactive opening (why the bot is there / how it behaves)
 - Why: a conversational bot needs to know WHY it is in the meeting and HOW to behave, and — when
   told — should open the meeting itself instead of waiting for a human. The instruction must
   reach the AI provider on EVERY turn (not just first use), and the opening must fire exactly
@@ -282,7 +282,7 @@ critical path.
     `JoinRequestSerializer`, plus a cross-field `validate()` that raises `ValidationError` if
     `system_prompt` is non-empty while `can_speak` is False (a transcript-only bot cannot use a
     prompt). Thread it onto the Bot row via `elect_and_create_bot` + the `join` view, same as
-    `can_speak` in P18.
+    `can_speak` in P17.
   - Thread the prompt into EVERY turn WITHOUT changing the P13 abstraction: in
     `AIResponder.run_once` (`bots/bot_controller/ai_responder.py`), after
     `context = build_context(self.meeting)`, prepend a system entry when set —
@@ -309,7 +309,7 @@ critical path.
   conversational bot WITHOUT `system_prompt` behaves exactly like P16 (no opening); sending
   `system_prompt` with `can_speak=false` → 400; `system_prompt` longer than 2000 chars → 400.
   Migrations created; `manage.py check` clean.
-- Depends on: P18
+- Depends on: P17
 
 ### [ ] P19 — Fallback STT provider (Deepgram/Whisper) — optional, off the critical path
 - Why: capture speech when Google Meet's own live captions are disabled/unavailable for a

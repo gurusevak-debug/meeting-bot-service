@@ -86,6 +86,7 @@ class Bot(models.Model):
     last_heartbeat = models.DateTimeField(null=True, blank=True)  # "I'm still running" timestamp
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    can_speak = models.BooleanField(default=False)
 
     def save(self, *args, **kwargs) -> None:
         if not self.object_id:

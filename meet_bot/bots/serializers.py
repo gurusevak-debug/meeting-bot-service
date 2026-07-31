@@ -33,6 +33,7 @@ class BotSerializer(serializers.ModelSerializer):
             "state",
             "created_at",
             "updated_at",
+            "can_speak",
         ]
 
 
@@ -59,6 +60,7 @@ class JoinRequestSerializer(serializers.Serializer):
     max_seconds = serializers.IntegerField(
         required=False, default=3600, min_value=10, max_value=86400
     )
+    can_speak = serializers.BooleanField(required=False, default=False)
 
     def validate_meeting_url(self, value):
         if "meet.google.com" not in value:
