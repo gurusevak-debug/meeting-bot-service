@@ -17,6 +17,8 @@ from bots.live.audio_inject import AudioInjector
 
 from bots.bot_controller.ai_responder import AIResponder, register_self_participant
 
+from django.conf import settings
+
 logger = logging.getLogger(__name__)
 
 
@@ -162,7 +164,10 @@ class BotController:
             return
         self._debug_screenshot(adapter, "in_meeting")  # shows the real meeting, once admitted
         adapter.ensure_unmuted()
-        adapter.enable_captions()
+        captions_on = adapter.enable_captions()
+        if not captions_on and settings.STT_PROVIDER:
+            self._run_stt_loop(adapter, deadline)      # new method, below
+            return
         try:
             while adapter.is_in_meeting() and time.time() < deadline:
                 self._heartbeat()
@@ -172,6 +177,31 @@ class BotController:
                 time.sleep(self.poll_seconds)
         except KeyboardInterrupt:
             logger.info("Transcriber stopped by user")
+    
+    def _run_stt_loop(self, adapter, deadline) -> None:
+        import time, subprocess
+        from django.conf import settings
+        from bots.stt import get_stt_provider
+        from bots.stt.save import save_stt_segments
+        provider_name = settings.STT_PROVIDER
+        provider = get_stt_provider()
+        monitor = f"meeting_audio_{self.bot.name}.monitor"
+        secs = settings.STT_CHUNK_SECONDS
+        while adapter.is_in_meeting() and time.time() < deadline:
+            self._heartbeat()
+            chunk_start_ms = int(time.time() * 1000)
+            # Record `secs` seconds of the meeting audio as a WAV (adjust flags for your PA setup):
+            wav = subprocess.run(
+                ["parec", f"--device={monitor}", "--format=s16le", "--rate=16000",
+                 "--channels=1", "--file-format=wav", f"--latency-msec=100"],
+                capture_output=True, timeout=secs + 5,
+            ).stdout   # NOTE: parec streams; in practice use `timeout {secs} parec ... > chunk.wav`
+            try:
+                segments = provider.transcribe(wav)
+                save_stt_segments(self.meeting, segments,
+                                  provider=provider_name, chunk_start_ms=chunk_start_ms)
+            except Exception:
+                logger.exception("STT chunk failed; skipping")
 
     def _listen(self, adapter) -> None:
         deadline = time.time() + self.max_seconds

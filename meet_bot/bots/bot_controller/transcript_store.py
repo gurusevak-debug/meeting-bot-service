@@ -40,7 +40,7 @@ class TranscriptStore:
                 "timestamp_ms": payload["timestamp_ms"],
                 "duration_ms": payload["duration_ms"],
                 "is_final": payload["is_final"],
-                "source": Utterance.Source.CLOSED_CAPTION,
+                "source": payload.get("source", Utterance.Source.CLOSED_CAPTION),
             },
         )
         return utterance

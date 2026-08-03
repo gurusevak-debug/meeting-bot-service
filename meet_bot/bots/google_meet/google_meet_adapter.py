@@ -10,6 +10,8 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
+from django.conf import settings
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -75,8 +77,15 @@ class GoogleMeetAdapter:
         options.add_argument("--use-fake-ui-for-media-stream")  # auto-accept mic/cam popups
         options.add_argument("--disable-blink-features=AutomationControlled")  # look less like a bot
         options.add_argument("--window-size=1280,720")
-        options.add_argument("--mute-audio")
 
+        # P20: when STT fallback is enabled we NEED the meeting audio, so don't mute, and send
+        # Chrome's playback to a dedicated sink (NOT the talk-in mic sink, or we'd echo).
+        from django.conf import settings
+        if not settings.STT_PROVIDER:
+            options.add_argument("--mute-audio")
+        else:
+            os.environ["PULSE_SINK"] = f"meeting_audio_{self.display_name}"  # created in H2
+            
         # Selenium Manager (built into Selenium 4.6+) downloads the matching chromedriver.
         self.driver = webdriver.Chrome(options=options)
         logger.info("Chrome started")

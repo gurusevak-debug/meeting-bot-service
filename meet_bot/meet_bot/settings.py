@@ -63,6 +63,13 @@ OPENAI_TTS_VOICE = env("OPENAI_TTS_VOICE", default="alloy")
 DEEPGRAM_API_KEY = env("DEEPGRAM_API_KEY", default="")
 DEEPGRAM_TTS_MODEL = env("DEEPGRAM_TTS_MODEL", default="aura-2-thalia-en")
 
+# ---- Fallback STT (P20) ----
+STT_PROVIDER = env("STT_PROVIDER", default="")           # empty = STT disabled
+DEEPGRAM_STT_MODEL = env("DEEPGRAM_STT_MODEL", default="nova-2")
+WHISPER_MODEL = env("WHISPER_MODEL", default="whisper-1")
+STT_CHUNK_SECONDS = env.int("STT_CHUNK_SECONDS", default=8)
+
+
 # Application definition
 
 INSTALLED_APPS = [

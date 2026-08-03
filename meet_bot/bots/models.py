@@ -127,6 +127,8 @@ class Utterance(models.Model):
 
     class Source(models.TextChoices):
         CLOSED_CAPTION = "closed_caption", "Closed Caption"
+        DEEPGRAM = "deepgram", "Deepgram STT"
+        WHISPER = "whisper", "OpenAI Whisper STT"
         # Future: DEEPGRAM, WHISPER (see REQUIREMENT.md §9)
 
     meeting = models.ForeignKey(Meeting, on_delete=models.CASCADE, related_name="utterances")
