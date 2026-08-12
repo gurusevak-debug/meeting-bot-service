@@ -10,6 +10,8 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
+from selenium.common.exceptions import TimeoutException
+
 from django.conf import settings
 
 logger = logging.getLogger(__name__)
@@ -72,6 +74,8 @@ class GoogleMeetAdapter:
 
         options = Options()
         # IMPORTANT: no --headless. Google Meet blocks headless Chrome.
+        options.page_load_strategy = "eager"   # don't wait for full 'load' event, only DOM-ready
+
         options.add_argument("--no-sandbox")            # needed inside containers
         options.add_argument("--disable-dev-shm-usage") # avoid Chrome crashes in containers
         options.add_argument("--use-fake-ui-for-media-stream")  # auto-accept mic/cam popups
@@ -88,6 +92,7 @@ class GoogleMeetAdapter:
             
         # Selenium Manager (built into Selenium 4.6+) downloads the matching chromedriver.
         self.driver = webdriver.Chrome(options=options)
+        self.driver.set_page_load_timeout(30)  # fail fast & clean instead of hanging on a stuck load
         logger.info("Chrome started")
 
     def leave(self) -> None:
@@ -109,7 +114,13 @@ class GoogleMeetAdapter:
         if self.driver is None:
             raise RuntimeError("Call start() before join()")
 
-        self.driver.get(self.meeting_url)
+        try:
+            self.driver.get(self.meeting_url)
+        except TimeoutException:
+            # With page_load_strategy="eager", DOM is very likely usable even if this fires -
+            # some background request just didn't finish. Log and continue rather than fail.
+            logger.warning("Page load timed out after %ss; continuing since DOM should be ready", 30)
+
 
         time.sleep(10)
         # Type the display name if the guest name box shows up.

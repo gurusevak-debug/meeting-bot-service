@@ -1,7 +1,7 @@
 import logging
 import time
 
-from django.db import transaction
+from django.db import transaction, close_old_connections
 from django.utils import timezone
 
 from bots.google_meet.google_meet_adapter import GoogleMeetAdapter
@@ -74,6 +74,7 @@ class BotController:
         return GoogleMeetAdapter(self.meeting.meeting_url, self.bot.name)
 
     def _set_state(self, state: str) -> None:
+        close_old_connections()  # drop any stale/dead connection so Django reopens a fresh one
         self.bot.state = state
         self.bot.save(update_fields=["state", "updated_at"])
         logger.info("Bot %s -> %s", self.bot.object_id, state)
