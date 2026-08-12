@@ -12,6 +12,7 @@ from bots.models import Participant
 
 from bots.models import Meeting, Participant
 
+from django.db import close_old_connections
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,7 @@ class AIResponder:
     def _loop(self) -> None:
         self._open_if_configured()          # one-time proactive opening (P18)
         while not self._stop.is_set():
+            close_old_connections()  # discard a stale/dead connection so Django reopens one
             try:
                 self.run_once()
             except Exception:                # defensive: the thread must never die
