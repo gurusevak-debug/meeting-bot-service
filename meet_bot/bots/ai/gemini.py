@@ -11,7 +11,7 @@ class GeminiResponseProvider(AIResponseProvider):
         # client don't need a real key.
         self._api_key = settings.GEMINI_API_KEY
 
-    def _stream_reply(self, context: list[dict]) -> Iterable[str]:
+    def _stream_reply(self, context: list[dict], session_id: str | None = None) -> Iterable[str]:
         client = genai.Client(api_key=self._api_key)
         prompt = self._format_prompt(context)
         for chunk in client.models.generate_content_stream(

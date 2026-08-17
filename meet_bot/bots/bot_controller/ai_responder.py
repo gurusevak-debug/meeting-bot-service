@@ -51,7 +51,7 @@ class AIResponder:
             if self.system_prompt:
                 context = [{"speaker": "system", "text": self.system_prompt}] + context
 
-            reply = get_response_provider().generate_reply(context)
+            reply = get_response_provider().generate_reply(context, session_id=self.meeting.object_id)
             if not (reply or "").strip():
                 return
             wav = get_tts_provider().synthesize(reply)
@@ -99,7 +99,7 @@ class AIResponder:
             return
         try:
             context = [{"speaker": "system", "text": self.system_prompt}]
-            reply = get_response_provider().generate_reply(context)
+            reply = get_response_provider().generate_reply(context, session_id=self.meeting.object_id)
             if not (reply or "").strip():
                 return
             wav = get_tts_provider().synthesize(reply)

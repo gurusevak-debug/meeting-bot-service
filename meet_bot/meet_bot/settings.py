@@ -69,6 +69,12 @@ DEEPGRAM_STT_MODEL = env("DEEPGRAM_STT_MODEL", default="nova-2")
 WHISPER_MODEL = env("WHISPER_MODEL", default="whisper-1")
 STT_CHUNK_SECONDS = env.int("STT_CHUNK_SECONDS", default=8)
 
+# ---- Cygnus workflow AI provider ----
+CYGNUS_BASE_URL = env("CYGNUS_BASE_URL", default="https://api.cygnusalpha.one")
+CYGNUS_WORKFLOW = env("CYGNUS_WORKFLOW", default="guru-sevak-workflow")
+CYGNUS_MOBILE_NUMBER = env("CYGNUS_MOBILE_NUMBER", default="")
+CYGNUS_AUTH_TOKEN = env("CYGNUS_AUTH_TOKEN", default="")
+CYGNUS_COOKIE = env("CYGNUS_COOKIE", default="")
 
 # Application definition
 

@@ -12,8 +12,8 @@ class AIResponseProvider(ABC):
     """
 
     @abstractmethod
-    def _stream_reply(self, context: list[dict]) -> Iterable[str]:
+    def _stream_reply(self, context: list[dict], session_id: str | None = None) -> Iterable[str]:
         ...
 
-    def generate_reply(self, context: list[dict]) -> str:
-        return "".join(chunk for chunk in self._stream_reply(context))
+    def generate_reply(self, context: list[dict], session_id: str | None = None) -> str:
+        return "".join(chunk for chunk in self._stream_reply(context, session_id=session_id))

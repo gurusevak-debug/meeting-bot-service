@@ -7,7 +7,7 @@ from bots.ai.gemini import GeminiResponseProvider
 from unittest import mock
 
 class _FakeProvider(AIResponseProvider):
-    def _stream_reply(self, context):
+    def _stream_reply(self, context, session_id=None):
         yield "Hello"
         yield ", "
         yield "world"

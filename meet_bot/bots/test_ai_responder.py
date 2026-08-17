@@ -34,7 +34,7 @@ class RunOnceTests(SimpleTestCase):
         r = _make()
         r.run_once()
         self.assertEqual([c[0] for c in mgr.mock_calls], ["boundary", "claim", "build", "play"])
-        get_ai.return_value.generate_reply.assert_called_once_with(build.return_value)
+        get_ai.return_value.generate_reply.assert_called_once_with(build.return_value, session_id=mock.ANY)
         get_tts.return_value.synthesize.assert_called_once_with("hello there")
         play.assert_called_once_with(r.audio_injector, b"WAVDATA")
 
