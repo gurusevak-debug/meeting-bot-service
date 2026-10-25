@@ -8,5 +8,8 @@ psycopg[binary]==3.2.3
 channels==4.1.0
 daphne==4.1.2
 whitenoise==6.7.0
-google-genai==2.14.0
 httpx==0.28.1
+# LiveKit voice bridge; same versions as the Cygnus worker.
+livekit==1.1.14
+livekit-api==1.2.0
+numpy==2.2.6

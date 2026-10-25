@@ -15,7 +15,7 @@ into `task.md` as small subtasks, implement test-first, verify, then mark it don
   path (Phases A–C) comes first; scale-out (Phase E) comes when needed.
 - Note on IDs: task IDs (`Pxx`) are stable labels, not an ordering — after the Phase D "AI
   Response & Voice Loop" phase was inserted, ID numbers no longer run strictly top-to-bottom
-  (e.g. Phase D holds P13–P20 while Phase E holds P7–P9). Follow **phase order + `Depends on`**,
+  (e.g. Phase D holds P13–P21 while Phase E holds P7–P9). Follow **phase order + `Depends on`**,
   not the numeric ID.
 
 ---
@@ -173,7 +173,12 @@ compute cost/latency for no benefit. The AI pipeline reads directly from `Uttera
 Deepgram/Whisper STT task (P19) is only an OPTIONAL fallback transcript source, off the
 critical path.
 
-### [x] P13 — AI response provider abstraction
+> **Update:** the caption → LLM → TTS loop above (P13, P14, P15, P16, P18, P19) is
+> **superseded by P21**. Voice now goes only through the Cygnus LiveKit agent, and that code
+> has been deleted. The entries below are kept as history.
+
+### [x] P13 — AI response provider abstraction (superseded by P21)
+- Superseded by P21: `bots/ai/` was deleted. Replies now come from the Cygnus LiveKit agent.
 - Why: generating the bot's reply must not be hard-wired to one vendor; the provider will change
   over time, and the rest of the pipeline should not care which one is used.
 - Do: a pluggable interface that takes recent `Utterance` context for a meeting and returns a
@@ -188,7 +193,9 @@ critical path.
   a mocked provider.
 - Depends on: P6.6
 
-### [x] P14 — TTS provider abstraction + playback into the meeting
+### [x] P14 — TTS provider abstraction + playback into the meeting (superseded by P21)
+- Superseded by P21: `bots/tts/` was deleted. The agent's audio is played into `vmic_<id>` by
+  the LiveKit bridge.
 - Why: the collected reply text must become audible speech in the meeting, and the TTS vendor
   must be swappable like the AI provider.
 - Do: convert the AI's collected reply text into audio and play it through the bot's existing
@@ -198,7 +205,9 @@ critical path.
   existing talk-in path; provider swappable via config; tested with a mocked TTS backend.
 - Depends on: —
 
-### [x] P15 — Speak / turn-taking decision logic
+### [x] P15 — Speak / turn-taking decision logic (superseded by P21)
+- Superseded by P21: `turn_taking.py` was deleted. The Cygnus agent handles turn-taking, and
+  only one speaking bot per meeting is allowed at creation time.
 - Why: deciding WHEN, and whether THIS bot specifically, should respond is not "reply after any
   silence" — it needs a real turn boundary, must ignore the bot's own speech, and must arbitrate
   when multiple bots share a meeting.
@@ -219,7 +228,9 @@ critical path.
   thresholds are configurable; tested.
 - Depends on: P6.6
 
-### [x] P16 — End-to-end AI voice-loop orchestration
+### [x] P16 — End-to-end AI voice-loop orchestration (superseded by P21)
+- Superseded by P21: `AIResponder` was deleted. `BotController` starts the LiveKit bridge
+  instead.
 - Why: the pieces above are only useful wired together, per active bot/meeting, with
   conversation state maintained across turns.
 - Do: wire it together — P15 decides a response window is open, P13 is invoked with recent
@@ -239,6 +250,9 @@ critical path.
 - Depends on: P13, P14, P15
 
 ### [x] P17 — Talk-permission gate (opt-in speaking; transcript-only by default)
+- Note (P21): `can_speak` now means "this bot bridges the meeting to the Cygnus agent". Only one
+  speaking bot per meeting is allowed (a second request gets 409). Transcript-only is still the
+  default.
 - Why: every bot from `POST /api/bots/join/` currently starts the full AI voice loop
   unconditionally — `BotController.run()` starts `AIResponder` whenever media is enabled, so a
   freshly-created bot can always speak. There is no way to create a transcript-only bot, and
@@ -266,7 +280,9 @@ critical path.
   both paths; migration created; `manage.py check` clean.
 - Depends on: P16
 
-### [x] P18 — System prompt + proactive opening (why the bot is there / how it behaves)
+### [x] P18 — System prompt + proactive opening (why the bot is there / how it behaves) (superseded by P21)
+- Superseded by P21: `Bot.system_prompt` and `Meeting.opening_done` were removed (migration
+  0007). `/join/` rejects `system_prompt` with 400. The Cygnus workflow owns the prompt and greeting.
 - Why: a conversational bot needs to know WHY it is in the meeting and HOW to behave, and — when
   told — should open the meeting itself instead of waiting for a human. The instruction must
   reach the AI provider on EVERY turn (not just first use), and the opening must fire exactly
@@ -311,7 +327,8 @@ critical path.
   Migrations created; `manage.py check` clean.
 - Depends on: P17
 
-### [x] P19 — TTS provider fallback chain (resilient speaking; Gemini → OpenAI → Deepgram)
+### [x] P19 — TTS provider fallback chain (resilient speaking; Gemini → OpenAI → Deepgram) (superseded by P21)
+- Superseded by P21: the TTS fallback chain was deleted with `bots/tts/`. The Cygnus agent does TTS.
 - Why: the bot speaks through a SINGLE TTS provider (Gemini) via one shared call site,
   `get_tts_provider().synthesize(text)` in `meet_bot/bots/bot_controller/ai_responder.py` — used
   by BOTH the normal per-turn reply (`run_once`) AND P18's proactive opening
@@ -369,6 +386,10 @@ critical path.
   reach it unchanged through the one shared `synthesize()` call site.
 
 ### [ ] P20 — Fallback STT provider (Deepgram/Whisper) — optional, off the critical path
+- Note (P21): rebuild on `meet_out_<id>`. The old `bots/stt/` code and its never-created
+  `meeting_audio_<name>` sink were removed. A new STT source must read the per-bot capture
+  sink `meet_out_<id>.monitor`, which exists for speaking bots and (since P22) recording
+  transcribers. The P22 WAV files can also be transcribed after the meeting.
 - Why: capture speech when Google Meet's own live captions are disabled/unavailable for a
   meeting. Explicitly OPTIONAL and NON-blocking for P13–P16, which read from `Utterance`
   regardless of what produced the rows.
@@ -381,6 +402,48 @@ critical path.
   correctly (no duplication regressions from P6.6); provider is swappable via config; tested.
 - Depends on: P6.6 (writes the same `Utterance` table; must not reintroduce the duplication that
   P6.6 fixes); benefits from P7 (async processing)
+
+### [~] P21 — LiveKit-only voice (Cygnus agent)
+- Spec: `.kiro/specs/livekit-only-voice/` (requirements, design, tasks). Working file: `task.md`.
+- Why: one voice path. A `can_speak` bot bridges the meeting audio to the Cygnus LiveKit agent
+  and plays the agent's reply into the meeting. The caption → LLM → TTS loop (P13–P16, P18,
+  P19) is removed. Caption transcript saving is unchanged.
+- Do: token sources (`TOKEN_MODE=self|cygnus`), bridge state + bounded reconnect, `voice`
+  status on the bot, one speaking bot per meeting (409), config check (503), capture sink
+  `meet_out_<id>`, cleanup on every exit path, migration 0007 dropping the old voice fields,
+  docs.
+- Status: spec tasks 1–10 done (code, tests, migration). Docs are in progress (task 11).
+  Still open: Docker image check (12.2) and the manual end-to-end check against a real Meet
+  plus Cygnus (13).
+- Acceptance: the spec's requirements; `check`, `makemigrations --check` and `test bots`
+  green; the Docker image imports `livekit.rtc`/`livekit.api`; the README manual checklist passes.
+- Depends on: P17
+
+### [~] P22 — Meeting audio recording (one WAV per transcriber session, found by meeting URL)
+- Requested by the user while P21 docs were still open; P21 stays `[~]`. Working subtasks:
+  the P22 section of `task.md`.
+- Why: keep the meeting audio so more can be learned from a meeting later (re-transcription,
+  review), next to the caption transcript.
+- Do: the TRANSCRIBER bot (one per meeting, so no duplicate audio when several bots join)
+  plays Chrome into its `meet_out_<id>` capture sink (also for non-speaking bots) and, once
+  admitted, records `meet_out_<id>.monitor` with `parec` into a 16 kHz mono 16-bit WAV.
+  Files live under `RECORDINGS_DIR/<meet-code>/<meeting object_id>/<UTC start>_<bot>.wav`;
+  a `Recording` row (migration 0008) stores the path, `meeting_key` (meet code), state,
+  duration and size. Token-auth API: `GET /api/recordings/?meeting_url=<url>`,
+  `GET /api/recordings/<object_id>/`, `GET /api/recordings/<object_id>/audio/`,
+  `GET /api/meetings/<object_id>/recordings/`. Settings: `RECORDING_ENABLED`,
+  `RECORDINGS_DIR`, `RECORDING_SAMPLE_RATE`. Recording errors never break caption saving.
+- Acceptance: a transcriber run creates one `Recording` + a valid WAV; listeners record
+  nothing; a recorder failure still saves captions; recordings are listed by meeting URL
+  (including URL variants such as `?authuser=0`) and downloadable with a token only; the
+  recorder stops before the capture sink is removed; `check`, `makemigrations --check`,
+  `test bots` green.
+- Known limits: the speaking bot's own (agent) voice is not in the recording (Chrome does not
+  play back its own mic); WAV is ~115 MB/hour; no retention policy yet (see P12).
+- Status (2026-10-25): code, migration 0008, tests (`test_recordings.py`) and docs done; full
+  suite green; recorder smoke-tested against real PulseAudio. Open: one manual run in a real
+  Meet (task.md P22 step 9), then mark `[x]`.
+- Depends on: P21 (the `meet_out_<id>` capture sink)
 
 ## Phase E — Scale-out (multi-server, when needed)
 Goal: run bots across many machines with a real job system.

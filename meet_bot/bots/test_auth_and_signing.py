@@ -1,3 +1,5 @@
+from unittest import mock
+
 from django.contrib.auth.models import User
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APITestCase
@@ -28,6 +30,11 @@ class JoinAuthTests(APITestCase):
     def setUp(self):
         self.user = User.objects.create_user(username="tester", password="x")
         self.token = Token.objects.create(user=self.user)
+        # Never start a real bot: the detached run_bot child would use the dev DB, not the
+        # test DB, and launch Chrome/PulseAudio.
+        patcher = mock.patch("bots.views.spawn_bot_process")
+        self.mock_spawn = patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_join_without_token_is_rejected(self):
         r = self.client.post(
@@ -46,6 +53,7 @@ class JoinAuthTests(APITestCase):
         body = r.json()
         self.assertIn("token=", body["live_url"])
         self.assertIn("token=", body["talk_url"])
+        self.mock_spawn.assert_called_once()
 
 
 class LiveTalkAccessTests(APITestCase):

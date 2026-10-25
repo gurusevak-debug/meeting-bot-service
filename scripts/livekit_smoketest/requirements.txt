@@ -1,0 +1,5 @@
+# Same LiveKit SDK versions as Cygnus (ca-core-backend requirements.txt).
+livekit==1.1.14
+livekit-api==1.2.0
+httpx==0.28.1
+numpy==2.2.6

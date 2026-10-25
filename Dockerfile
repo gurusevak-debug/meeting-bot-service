@@ -44,7 +44,9 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 # 5) Run as a non-root user (PulseAudio and Chrome behave better; safer too).
-RUN useradd -m -u 1000 app && chown -R app:app /app
+#    The recordings folder must exist (owned by app) before the named volume is mounted
+#    on it, or Docker creates it root-owned and the bot cannot write WAV files.
+RUN useradd -m -u 1000 app && mkdir -p /app/meet_bot/recordings && chown -R app:app /app
 USER app
 
 EXPOSE 8000

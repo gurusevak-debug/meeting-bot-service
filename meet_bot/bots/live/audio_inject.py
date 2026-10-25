@@ -103,26 +103,55 @@ class AudioInjector:
                     break  # pacat went away; stop this connection
 
     def stop(self) -> None:
-        """Stop the server, stop pacat, and remove the virtual mic. Safe to call once."""
+        """Stop the server and pacat, then unload the virtual mic modules.
+
+        Each step is guarded so a failure never skips the module unloads (Req 5.10, 5.12).
+        Safe to call more than once.
+        """
         if self._server is not None:
-            self._server.shutdown()
-            self._server = None
-        if self._pacat is not None:
+            server, self._server = self._server, None
             try:
-                if self._pacat.stdin:
-                    self._pacat.stdin.close()
+                server.shutdown()
             except Exception:
-                pass
-            self._pacat.terminate()
+                logger.exception("Audio-in websocket for %s did not shut down cleanly",
+                                 self.sink_name)
+        if self._pacat is not None:
+            pacat, self._pacat = self._pacat, None
             try:
-                self._pacat.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._pacat.kill()
-            self._pacat = None
+                self._stop_pacat(pacat)
+            except OSError as exc:
+                logger.warning("Stopping pacat for %s failed: %s", self.sink_name, exc)
+        # Remap source first: it reads from the null sink's monitor.
         if self._remap_module_id is not None:
-            subprocess.run(["pactl", "unload-module", self._remap_module_id])
-            self._remap_module_id = None
+            module_id, self._remap_module_id = self._remap_module_id, None
+            self._unload(module_id, self.mic_source)
         if self._module_id is not None:
-            subprocess.run(["pactl", "unload-module", self._module_id])
-            self._module_id = None
+            module_id, self._module_id = self._module_id, None
+            self._unload(module_id, self.sink_name)
         logger.info("Audio injector stopped and virtual mic removed")
+
+    @staticmethod
+    def _stop_pacat(pacat: subprocess.Popen) -> None:
+        if pacat.stdin:
+            try:
+                pacat.stdin.close()
+            except (OSError, ValueError):
+                pass   # pipe already broken / closed: pacat is going away anyway
+        pacat.terminate()
+        try:
+            pacat.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pacat.kill()
+
+    @staticmethod
+    def _unload(module_id: str, name: str) -> None:
+        """Unload one PulseAudio module; never raises, WARNING (id + name) on failure."""
+        try:
+            result = subprocess.run(["pactl", "unload-module", module_id],
+                                    capture_output=True, text=True)
+        except OSError as exc:
+            logger.warning("unload-module %s (%s) failed: %s", module_id, name, exc)
+            return
+        if result.returncode != 0:
+            logger.warning("unload-module %s (%s) failed: %s", module_id, name,
+                           (result.stderr or "").strip())

@@ -43,38 +43,36 @@ CSRF_TRUSTED_ORIGINS = env.list(
     "CSRF_TRUSTED_ORIGINS", default=["https://localhost"]
 )
 
-AI_RESPONSE_PROVIDER = env("AI_RESPONSE_PROVIDER", default="gemini")
-GEMINI_API_KEY = env("GEMINI_API_KEY", default="")
-GEMINI_MODEL = env("GEMINI_MODEL", default="gemini-1.5-flash")
+# ---- LiveKit voice bridge (Cygnus) ----
+# The only voice path: can_speak bots speak through the Cygnus LiveKit agent
+# (bots/livekit_bridge/).
+# self | cygnus. self = the bot mints its own LiveKit token from LIVEKIT_*;
+# cygnus = the bot asks Cygnus's token endpoint (CYGNUS_API_URL / CYGNUS_API_KEY).
+TOKEN_MODE = env("TOKEN_MODE", default="self")
+# Used only when TOKEN_MODE=cygnus. CYGNUS_API_KEY is a secret: env only, never logged.
+CYGNUS_API_URL = env("CYGNUS_API_URL", default="")
+CYGNUS_API_KEY = env("CYGNUS_API_KEY", default="")
+# Same values the Cygnus LiveKit worker runs with. LIVEKIT_API_SECRET grants full control of
+# that LiveKit project: env only, never logged.
+LIVEKIT_URL = env("LIVEKIT_URL", default="")
+LIVEKIT_API_KEY = env("LIVEKIT_API_KEY", default="")
+LIVEKIT_API_SECRET = env("LIVEKIT_API_SECRET", default="")
+# Optional: sent as participant metadata {"voice_integration_id": ...} when set.
+VOICE_INTEGRATION_ID = env("VOICE_INTEGRATION_ID", default="")
+LIVEKIT_EXCLUDED_TRACKS = env.list("LIVEKIT_EXCLUDED_TRACKS",
+                                   default=["hold-music", "thinking-filler"])
+LIVEKIT_PLAYBACK_LATENCY_MS = env.int("LIVEKIT_PLAYBACK_LATENCY_MS", default=100)
+# Experiment (Cygnus doc §9.2): set sip.callStatus=active so the worker may skip its 30 s
+# outbound wait. Whether the worker honours it for non-SIP participants is UNKNOWN.
+LIVEKIT_SET_CALL_ACTIVE = env.bool("LIVEKIT_SET_CALL_ACTIVE", default=False)
 
-# ---- TTS provider (P14) ----
-TTS_PROVIDER = env("TTS_PROVIDER", default="gemini")
-GEMINI_TTS_MODEL = env("GEMINI_TTS_MODEL", default="gemini-3.1-flash-tts-preview")
-GEMINI_TTS_VOICE = env("GEMINI_TTS_VOICE", default="Kore")
-
-# ---- Turn-taking (P15) ----
-TURN_SILENCE_SECONDS = env.float("TURN_SILENCE_SECONDS", default=2.0)
-
-# ---- TTS fallback chain (P19) ----
-TTS_FALLBACK_PROVIDERS = env.list("TTS_FALLBACK_PROVIDERS", default=[])
-OPENAI_API_KEY = env("OPENAI_API_KEY", default="")
-OPENAI_TTS_MODEL = env("OPENAI_TTS_MODEL", default="gpt-4o-mini-tts")
-OPENAI_TTS_VOICE = env("OPENAI_TTS_VOICE", default="alloy")
-DEEPGRAM_API_KEY = env("DEEPGRAM_API_KEY", default="")
-DEEPGRAM_TTS_MODEL = env("DEEPGRAM_TTS_MODEL", default="aura-2-thalia-en")
-
-# ---- Fallback STT (P20) ----
-STT_PROVIDER = env("STT_PROVIDER", default="")           # empty = STT disabled
-DEEPGRAM_STT_MODEL = env("DEEPGRAM_STT_MODEL", default="nova-2")
-WHISPER_MODEL = env("WHISPER_MODEL", default="whisper-1")
-STT_CHUNK_SECONDS = env.int("STT_CHUNK_SECONDS", default=8)
-
-# ---- Cygnus workflow AI provider ----
-CYGNUS_BASE_URL = env("CYGNUS_BASE_URL", default="https://api.cygnusalpha.one")
-CYGNUS_WORKFLOW = env("CYGNUS_WORKFLOW", default="guru-sevak-workflow")
-CYGNUS_MOBILE_NUMBER = env("CYGNUS_MOBILE_NUMBER", default="")
-CYGNUS_AUTH_TOKEN = env("CYGNUS_AUTH_TOKEN", default="")
-CYGNUS_COOKIE = env("CYGNUS_COOKIE", default="")
+# ---- Meeting audio recording (P22) ----
+# The TRANSCRIBER bot (one per meeting) records the meeting audio it hears into a WAV file:
+# RECORDINGS_DIR/<meet-code>/<meeting object_id>/<UTC start>_<bot object_id>.wav
+RECORDING_ENABLED = env.bool("RECORDING_ENABLED", default=True)
+# An empty RECORDINGS_DIR= (as in .env.example) means the default folder.
+RECORDINGS_DIR = Path(env("RECORDINGS_DIR", default="") or BASE_DIR / "recordings")
+RECORDING_SAMPLE_RATE = env.int("RECORDING_SAMPLE_RATE", default=16000)
 
 # Application definition
 
@@ -145,6 +143,11 @@ DATABASES = {
 
 if env("DATABASE_URL", default=""):
     DATABASES["default"] = env.db("DATABASE_URL")
+
+# SQLite: start every atomic() with BEGIN IMMEDIATE so concurrent bot creators are serialized
+# by the single writer lock (the speaking-bot claim relies on this; see _lock_meeting_url).
+if DATABASES["default"]["ENGINE"] == "django.db.backends.sqlite3":
+    DATABASES["default"].setdefault("OPTIONS", {})["transaction_mode"] = "IMMEDIATE"
 
 # Password validation
 # https://docs.djangoproject.com/en/5.1/ref/settings/#auth-password-validators

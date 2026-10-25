@@ -9,7 +9,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data   # keeps data across restarts
     ports:
-      - "5432:5432"        # lets you connect from your host machine too, if useful
+      - "5440:5432"        # lets you connect from your host machine too, if useful
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U meetbot"]
       interval: 5s

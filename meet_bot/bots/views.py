@@ -3,11 +3,14 @@ from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
-from .models import Bot, Meeting, Utterance
-from .serializers import BotSerializer, MeetingSerializer, TranscriptLineSerializer, JoinRequestSerializer
+from .models import Bot, Meeting, Recording, Utterance
+from .recordings import meeting_storage_key, resolve_recording_path
+from .serializers import (BotSerializer, JoinRequestSerializer, MeetingSerializer,
+                          RecordingSerializer, TranscriptLineSerializer)
 
-from django.http import HttpResponse
+from django.http import FileResponse, Http404, HttpResponse
 
+import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -15,7 +18,10 @@ from django.conf import settings
 
 from rest_framework.permissions import IsAuthenticated
 
+from .livekit_bridge.config import voice_config_problems
 from .signing import make_access_token, verify_access_token
+
+logger = logging.getLogger(__name__)
 
 TALK_PAGE_HTML = """
 <!doctype html>
@@ -117,6 +123,53 @@ class MeetingViewSet(viewsets.ReadOnlyModelViewSet):
         serializer = TranscriptLineSerializer(lines, many=True)
         return Response(serializer.data)
 
+    @action(detail=True, methods=["get"], url_path="recordings",
+            permission_classes=[IsAuthenticated])
+    def recordings(self, request, object_id=None):
+        """This meeting session's audio recordings (DRF token required: audio is sensitive)."""
+        meeting = self.get_object()
+        recordings = meeting.recordings.select_related("meeting", "bot")
+        return Response(RecordingSerializer(recordings, many=True).data)
+
+
+class RecordingViewSet(viewsets.ReadOnlyModelViewSet):
+    """
+    Meeting audio recordings (P22). Every endpoint needs a DRF token: unlike transcripts,
+    raw meeting audio is never served anonymously.
+
+    Filters: `?meeting_url=<url>` (every session of that Meet code, any URL variant) and
+    `?meeting=<meeting object_id>`.
+    """
+
+    serializer_class = RecordingSerializer
+    permission_classes = [IsAuthenticated]
+    lookup_field = "object_id"
+    lookup_value_regex = r"[^/]+"
+
+    def get_queryset(self) -> QuerySet[Recording]:
+        queryset = Recording.objects.select_related("meeting", "bot")
+        meeting_url = self.request.query_params.get("meeting_url", "").strip()
+        if meeting_url:
+            queryset = queryset.filter(meeting_key=meeting_storage_key(meeting_url))
+        meeting_object_id = self.request.query_params.get("meeting", "").strip()
+        if meeting_object_id:
+            queryset = queryset.filter(meeting__object_id=meeting_object_id)
+        return queryset
+
+    @action(detail=True, methods=["get"], url_path="audio")
+    def audio(self, request, object_id=None):
+        """Download the WAV. A recording still in progress is served up to its last chunk."""
+        recording = self.get_object()
+        try:
+            path = resolve_recording_path(recording.file_path)
+        except ValueError:
+            logger.error("Recording %s has an invalid file_path", recording.object_id)
+            raise Http404("Recording file not found.")
+        if not path.is_file():
+            raise Http404("Recording file not found.")
+        return FileResponse(path.open("rb"), as_attachment=True, filename=path.name,
+                            content_type="audio/wav")
+
 
 class BotViewSet(viewsets.ReadOnlyModelViewSet):
     """Read-only API for bots. A bot's transcript resolves to its meeting's transcript."""
@@ -169,23 +222,42 @@ class BotViewSet(viewsets.ReadOnlyModelViewSet):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        # 2) Create the bot row (role election). Lazy import keeps Selenium out of the
-        #    read-only API's startup path.
-        from bots.bot_controller.bot_controller import elect_and_create_bot
-        bot = elect_and_create_bot(
-            data["meeting_url"], data["name"],
-            can_speak=data["can_speak"], system_prompt=data["system_prompt"],
-        )
+        # 2) A speaking bot needs working voice config; fail before any row exists (Req 4.5).
+        if data["can_speak"]:
+            problems = voice_config_problems()
+            if problems:
+                # One ERROR naming the settings; ConfigProblem never carries values (Req 4.10).
+                logger.error("Refusing speaking bot for %s: voice is not configured: %s",
+                             data["meeting_url"], "; ".join(str(p) for p in problems))
+                response = Response({
+                    "detail": "Voice is not configured.",
+                    "problems": [{"setting": p.setting, "reason": p.reason} for p in problems],
+                }, status=503)
+                # We already logged the one ERROR above; stop django.request from adding a
+                # second generic "Service Unavailable" ERROR for this 5xx (Req 4.10).
+                response._has_been_logged = True
+                return response
 
-        # 3) Start the bot in its own background process.
+        # 3) Create the bot row (role election + speaking claim). Lazy import keeps Selenium
+        #    out of the read-only API's startup path.
+        from bots.bot_controller.bot_controller import SpeakingBotConflict, elect_and_create_bot
+        try:
+            bot = elect_and_create_bot(data["meeting_url"], data["name"],
+                                       can_speak=data["can_speak"])
+        except SpeakingBotConflict as conflict:
+            return Response({"detail": "Meeting already has a speaking bot.",
+                             "speaking_bot": conflict.existing_object_id}, status=409)
+
+        # 4) Start the bot in its own background process.
         spawn_bot_process(bot, data["max_seconds"])
 
-        # 4) Return the bot + helpful URLs (live/talk fill in once the bot is running).
+        # 5) Return the bot + helpful URLs (live/talk fill in once the bot is running).
         body = BotSerializer(bot).data
         access_token = make_access_token(bot.object_id)
         body.update({
             "status_url": f"/api/bots/{bot.object_id}/",
             "transcript_url": f"/api/meetings/{bot.meeting.object_id}/transcript/",
+            "recordings_url": f"/api/meetings/{bot.meeting.object_id}/recordings/",
             "live_url": f"/api/bots/{bot.object_id}/live/?token={access_token}",
             "talk_url": f"/api/bots/{bot.object_id}/talk/?token={access_token}",
             "live_ws_url": f"/ws/bots/{bot.object_id}/live/?token={access_token}",

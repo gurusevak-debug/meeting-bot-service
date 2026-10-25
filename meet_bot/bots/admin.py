@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Bot, Meeting, Participant, Utterance
+from .models import Bot, Meeting, Participant, Recording, Utterance
 
 
 @admin.register(Meeting)
@@ -33,3 +33,11 @@ class UtteranceAdmin(admin.ModelAdmin):
     @admin.display(description="text")
     def short_text(self, obj) -> str:
         return obj.text[:60]
+
+
+@admin.register(Recording)
+class RecordingAdmin(admin.ModelAdmin):
+    list_display = ("object_id", "meeting_key", "state", "duration_ms", "size_bytes",
+                    "started_at", "meeting", "bot")
+    list_filter = ("state",)
+    search_fields = ("object_id", "meeting_key", "file_path", "meeting__meeting_url")

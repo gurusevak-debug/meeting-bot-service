@@ -41,11 +41,13 @@ class ClosedCaptionManager:
     # If a caption was saved and hasn't changed for this long, forget it (free memory).
     EVICT_AFTER = timedelta(seconds=60)
 
-    def __init__(self, save_utterance_callback: Callable[[dict], None]) -> None:
+    def __init__(self, save_utterance_callback: Callable[[dict], None], label: str = "") -> None:
         # The in-memory store: key -> CaptionEntry
         self._entries: dict[str, CaptionEntry] = {}
         # A function we call with a ready-to-save payload dict.
         self._save_utterance_callback = save_utterance_callback
+        # Context for log lines (BotController passes the bot's object_id).
+        self._label = label
 
     @staticmethod
     def _key(caption_data: dict) -> str:
@@ -87,7 +89,19 @@ class ClosedCaptionManager:
                 entry.saved = True  # nothing new was said — mark done, don't save a blank row
                 continue
 
-            self._save(entry)
+            try:
+                self._save(entry)
+            except Exception:
+                # One bad write must never lose the rest of the transcript (Req 2.6).
+                # The entry stays unsaved: process() retries it on the next poll; during
+                # flush we just log and move on to the next caption.
+                data = entry.caption_data
+                logger.exception(
+                    "Failed to save caption %s-%s for bot %s (%s)",
+                    data.get("device_id"), data.get("caption_id"), self._label or "-",
+                    "flush, skipping" if flush else "will retry next poll",
+                )
+                continue
             entry.saved = True
 
     def _save(self, entry: CaptionEntry) -> None:

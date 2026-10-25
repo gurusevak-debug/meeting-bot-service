@@ -7,3 +7,10 @@ db.*
 *.egg-info/
 .DS_Store
 *session.json
+.venv*
+meet_bot/recordings/
+# LiveKit smoke-test run outputs / local audio samples
+out/
+scripts/livekit_smoketest/out-*/
+scripts/livekit_smoketest/smoke_out*/
+*.wav

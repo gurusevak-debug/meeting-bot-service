@@ -28,6 +28,8 @@ services:
       # Inside Compose's network, the database's hostname is its SERVICE NAME ("db"),
       # not localhost. This overrides whatever DATABASE_URL is in your .env file.
       DATABASE_URL: postgres://meetbot:meetbot@db:5432/meetbot
+    volumes:
+      - recordings_data:/app/meet_bot/recordings   # meeting audio (WAV) survives rebuilds
     expose:
       - "8000"   # reachable to OTHER containers (like proxy), not published to your host
     labels:
@@ -64,3 +66,4 @@ services:
 
 volumes:
   postgres_data:
+  recordings_data:

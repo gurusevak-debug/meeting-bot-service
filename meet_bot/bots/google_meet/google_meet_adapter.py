@@ -12,8 +12,6 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from selenium.common.exceptions import TimeoutException
 
-from django.conf import settings
-
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -55,6 +53,9 @@ class GoogleMeetAdapter:
         self.use_virtual_display = use_virtual_display
         self._display: Display | None = None
         self.driver: webdriver.Chrome | None = None
+        # Speaking bots: name of an EXISTING PulseAudio sink Chrome must play the meeting
+        # into (BotController creates it before start()). None = today's behavior.
+        self.output_sink: str | None = None
 
     # ---- lifecycle: start / leave ---------------------------------------
     def start(self) -> None:
@@ -82,14 +83,15 @@ class GoogleMeetAdapter:
         options.add_argument("--disable-blink-features=AutomationControlled")  # look less like a bot
         options.add_argument("--window-size=1280,720")
 
-        # P20: when STT fallback is enabled we NEED the meeting audio, so don't mute, and send
-        # Chrome's playback to a dedicated sink (NOT the talk-in mic sink, or we'd echo).
-        from django.conf import settings
-        if not settings.STT_PROVIDER:
-            options.add_argument("--mute-audio")
+        if self.output_sink:
+            # LiveKit voice: Chrome's speaker output IS the meeting audio we send to the agent,
+            # so it must not be muted. PULSE_SINK is read by Chrome when it launches.
+            os.environ["PULSE_SINK"] = self.output_sink
+            logger.info("Chrome audio output -> PulseAudio sink %s (not muted)", self.output_sink)
         else:
-            os.environ["PULSE_SINK"] = f"meeting_audio_{self.display_name}"  # created in H2
-            
+            # Transcript-only bot: nobody needs the meeting audio.
+            options.add_argument("--mute-audio")
+
         # Selenium Manager (built into Selenium 4.6+) downloads the matching chromedriver.
         self.driver = webdriver.Chrome(options=options)
         self.driver.set_page_load_timeout(30)  # fail fast & clean instead of hanging on a stuck load

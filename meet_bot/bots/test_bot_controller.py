@@ -1,7 +1,11 @@
+from unittest import mock
+
 from django.test import TestCase
 
 from bots.bot_controller.bot_controller import BotController, elect_and_create_bot
 from bots.models import Bot, Meeting
+
+CTRL = "bots.bot_controller.bot_controller."
 
 
 class FakeAdapter:
@@ -110,3 +114,20 @@ class BotControllerTests(TestCase):
         # Transcriber is still active, so the meeting must NOT be ended.
         listener.meeting.refresh_from_db()
         self.assertEqual(listener.meeting.state, Meeting.State.ACTIVE)
+
+    def test_speaking_bot_without_media_never_starts_bridge_and_still_records(self):
+        # The voice path needs PulseAudio (vmic + meet_out); with media off the speaking
+        # bot is transcript-only and must not construct a bridge or a token source.
+        bot = elect_and_create_bot("https://meet.google.com/nomedia", "Talker", can_speak=True)
+        fake = FakeAdapter(caption_script=["Hello", "Hello everyone"], in_meeting_polls=3)
+        with mock.patch(CTRL + "LiveKitBridge") as bridge, \
+                mock.patch(CTRL + "token_source_for") as token_source_for:
+            BotController(bot.id, adapter_factory=lambda: fake, poll_seconds=0.0,
+                          max_seconds=5, enable_media=False).run()
+
+        bridge.assert_not_called()
+        token_source_for.assert_not_called()
+        bot.refresh_from_db()
+        self.assertEqual(bot.state, Bot.State.ENDED)
+        self.assertEqual(list(bot.meeting.utterances.values_list("text", flat=True)),
+                         ["Hello everyone"])
