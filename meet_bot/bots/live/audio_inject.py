@@ -5,6 +5,8 @@ import threading
 
 from websockets.sync.server import serve
 
+from bots.livekit_bridge.pulse import ensure_server
+
 logger = logging.getLogger(__name__)
 
 
@@ -54,6 +56,9 @@ class AudioInjector:
     # ---- 1) the virtual mic: must exist BEFORE Chrome starts -------------
     def create_mic(self) -> None:
         _require("pactl")
+        # The daemon must be up before any module is loaded: without it the mic, the
+        # capture sink and the recording all fail, and Chrome's media stack wedges.
+        ensure_server()
         result = subprocess.run(
             ["pactl", "load-module", "module-null-sink",
              f"sink_name={self.sink_name}",

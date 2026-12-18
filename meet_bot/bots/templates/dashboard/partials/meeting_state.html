@@ -1,0 +1,4 @@
+<p data-state="{{ state }}">
+  Status: <strong>{{ status_label }}</strong>
+  {% if newest_version %}· newest version {{ newest_version.version }} ({{ newest_version.status }}){% endif %}
+</p>

@@ -18,7 +18,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from bots.bot_controller.bot_controller import BotController, elect_and_create_bot
 from bots.google_meet.google_meet_adapter import GoogleMeetAdapter
 from bots.models import Bot
-from bots.test_bot_controller import FakeAdapter
+from bots.test_bot_controller import FakeAdapter, skip_exit_recheck_pause
 
 CTRL = "bots.bot_controller.bot_controller."
 CTRL_LOGGER = "bots.bot_controller.bot_controller"
@@ -64,7 +64,7 @@ class ScriptedAdapter(FakeAdapter):
             raise self._join_error
         super().join(timeout)
 
-    def enable_captions(self, timeout=60):
+    def enable_captions(self, timeout=60, tick=None):
         self.enable_captions_calls += 1
         self.captions_enabled = True
         return self._captions_ok
@@ -220,6 +220,7 @@ class ControllerWiringBase(VoiceFakesMixin, TestCase):
 
     def setUp(self):
         self.events: list[str] = []
+        skip_exit_recheck_pause(self)
         env = mock.patch.dict(os.environ, {})          # _start_virtual_mic sets PULSE_SOURCE
         env.start()
         self.addCleanup(env.stop)
@@ -242,10 +243,28 @@ class ControllerWiringBase(VoiceFakesMixin, TestCase):
             self.sink.monitor = f"{name}.monitor"
             return self.sink
 
+        # RecordMix (speaking transcribers only): a fake that never touches pactl.
+        self.mix = mock.MagicMock()
+        self.mix.includes_bot_audio = False
+
+        def make_mix(bot_object_id):
+            self.mix.monitor = f"rec_mix_{bot_object_id}.monitor"
+            self.mix.includes_bot_audio = False
+            return self.mix
+
+        def mix_create(capture_monitor, vmic_monitor):
+            self.events.append("mix_create")
+            self.mix.includes_bot_audio = True
+            return self.mix.monitor
+
+        self.mix.create.side_effect = mix_create
+        self.mix.remove.side_effect = lambda: self.events.append("mix_remove")
+
         self.mocks = {}
         for name, target in (("AudioInjector", mock.MagicMock(side_effect=make_audio)),
                              ("find_free_ports", mock.MagicMock(return_value=[12345])),
-                             ("NullSink", mock.MagicMock(side_effect=make_sink))):
+                             ("NullSink", mock.MagicMock(side_effect=make_sink)),
+                             ("RecordMix", mock.MagicMock(side_effect=make_mix))):
             patcher = mock.patch(CTRL + name, target)
             self.mocks[name] = patcher.start()
             self.addCleanup(patcher.stop)
@@ -432,8 +451,9 @@ class CaptionsUnavailableTests(ControllerWiringBase):
         self.assertIn(bot.object_id, errors[0])
         self.assertEqual(adapter.enable_captions_calls, 1)
         self.assertEqual(bot.meeting.utterances.count(), 0)
-        # Stayed until is_in_meeting() went False, refreshing the heartbeat every poll.
-        self.assertEqual(adapter.in_meeting_calls, len(polls) + 1)
+        # Stayed until is_in_meeting() went False twice in a row (2-miss exit rule),
+        # refreshing the heartbeat every poll.
+        self.assertEqual(adapter.in_meeting_calls, len(polls) + 2)
         self.assertTrue(adapter.left)
         self.assertEqual(bot.state, Bot.State.ENDED)
         self.assertEqual(heartbeats, sorted(heartbeats))

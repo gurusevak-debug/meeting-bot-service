@@ -1,0 +1,13 @@
+{% load display %}
+<p class="hint">{% if state == "live" %}live captions (draft){% else %}captions (draft){% endif %}</p>
+<table>
+  <caption>Meet's closed captions, as the bot saved them</caption>
+  <thead><tr><th scope="col">Time</th><th scope="col">Speaker</th><th scope="col">Text</th></tr></thead>
+  <tbody>
+  {% for row in captions %}
+    <tr><td>{{ row.timestamp_ms|clock }}</td><td>{{ row.participant }}</td><td>{{ row.text }}</td></tr>
+  {% empty %}
+    <tr><td colspan="3">No captions were saved for this occurrence.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>

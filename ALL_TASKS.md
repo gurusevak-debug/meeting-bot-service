@@ -445,6 +445,101 @@ critical path.
   Meet (task.md P22 step 9), then mark `[x]`.
 - Depends on: P21 (the `meet_out_<id>` capture sink)
 
+## Phase D.5 — Post-meeting transcript, occurrences and dashboard (P23)
+Spec: `.kiro/specs/post-meeting-llm-transcript/` (requirements, design, tasks). Each P23.x below is
+one group in the spec's `tasks.md`; expand it into `task.md` when it starts. One at a time, in
+order. Goal:
+- **One occurrence per sitting:** every sitting of a reused link (daily standup) is its own Meeting
+  occurrence with its own transcript, and extra bots stay idle.
+- **Clean final transcript:** after the meeting, a final transcript is made by sending each speaker
+  turn's audio to OpenAI `gpt-transcribe` (speaker and timing from Meet + VAD, words from the
+  audio).
+- **Operator tools:** a dashboard, an API, translations, downloads, webhooks and per-person proof.
+
+### [x] P23.0 — Meet DOM spike (manual)
+- Done 2026-10-28: DOM facts recorded in docs/livekit-integration/meet-dom-notes.md; selectors in google_meet/activity_js.py (still unverified against a live Meet).
+- Do: spec task 0. Confirm the speaker-tile, People panel and exit-page selectors/texts in a real
+  Meet; write `docs/livekit-integration/meet-dom-notes.md` and the constants in `activity_js.py`.
+- Acceptance: every unverified DOM item in the design is answered (or the fallback chosen).
+- Depends on: P22
+
+### [x] P23.1 — Occurrences, join service, reliable bot endings
+- Done 2026-10-28: occurrences, `services/join.py`, end reasons, leave-when-alone.
+- Do: spec group 1.
+  - Meeting_Key lookup, occurrence date and index, stale end, reopen after an abnormal end, title
+  - one Join_Service for API/CLI
+  - end reasons, exit classification, `--lang=en-US`, the 2-miss exit rule, heartbeat during
+    admission, leave-when-alone
+  - migrations 0009–0011
+- Acceptance: spec tasks 1.1–1.9 done; Properties 1–3 green; demo of two same-day occurrences and a
+  reopen.
+- Depends on: P23.0
+
+### [x] P23.2 — Worker foundation
+- Done 2026-10-28: Job queue, `run_transcript_worker`, sweeper, fingerprints, finish_check, Compose worker.
+- Do: spec group 2. DB job queue, `run_transcript_worker`, Compose `worker` (skip migrations),
+  sweeper (recovery with growth check, stale occurrences, prefix fingerprints, `finish_check`),
+  bot-side finish hook.
+- Acceptance: spec tasks 2.1–2.9; Property 15 green; a killed bot's recording is recovered and a
+  job queued.
+- Depends on: P23.1
+
+### [x] P23.3 — Idle listeners, takeover, recording content
+- Done 2026-10-28: unified meeting loop, takeover/demotion, RecordMix, low-disk guard.
+- Do: spec group 3. Capture sink for every bot, unified meeting loop, takeover and demotion,
+  agent-voice mix, low-disk guard, recording host.
+- Acceptance: spec tasks 3.1–3.5; Property 4 green; killing the transcriber hands recording to a
+  listener.
+- Depends on: P23.2
+
+### [x] P23.4 — Live speaker activity and attendance
+- Done 2026-10-28: live speaker activity + attendance capture (SpeakerEvent, ParticipantPresence).
+- Do: spec group 4. SpeakerEvent and ParticipantPresence, ActivityTracker and Recorder,
+  `read_activity`.
+- Acceptance: spec tasks 4.1–4.5; Property 17 green; a real Meet produces events and presence.
+- Depends on: P23.3
+
+### [x] P23.5 — Speaker turns and units (no model)
+- Done 2026-10-28: levels/VAD, turn builder with recording ownership, unit planner, `transcribe_file`.
+- Do: spec group 5. Audio reader, VAD, turn builder, unit planner, `transcribe_file`.
+- Acceptance: spec tasks 5.1–5.9; Properties 5–8 green; turns line up on a real recording.
+- Depends on: P23.4
+
+### [x] P23.6 — OpenAI transcription and final transcript
+- Done 2026-10-28: OpenAI providers + LLM_Client, validation, transliteration, assembly, pipeline, reprocess/backfill.
+- Do: spec group 6. Providers and LLMClient (`openai` pinned), validation, Hindi romanization,
+  line assembly, pipeline, versions, reprocess, backfill, live test.
+- Acceptance: spec tasks 6.1–6.14; Properties 9–12 and 16 green; a real Hinglish meeting gets a
+  `completed` final transcript.
+- Depends on: P23.5
+
+### [x] P23.7 — Transcript API, translations, webhooks, exports
+- Done 2026-10-28: Transcript API, translations, signed webhooks, TXT/MD/SRT/JSON exports.
+- Do: spec group 7.
+- Acceptance: spec tasks 7.1–7.8; Properties 13–14 green.
+- Depends on: P23.6
+
+### [x] P23.8 — Dashboard
+- Done 2026-10-28: staff Dashboard (home, series, meeting, join form, polling, audio seeking).
+- Do: spec group 8. Home, series page, join form, meeting page, live→final, progress, audio
+  seeking, downloads, accessibility pass.
+- Acceptance: spec tasks 8.1–8.6.
+- Depends on: P23.7
+
+### [x] P23.9 — Evidence pages and retention
+- Done 2026-10-28: People/person pages, turn clips and checks, evidence JSON, audio retention + purge_audio.
+- Do: spec group 9. People and person pages, clips, turn checks, evidence export, evidence hold,
+  `purge_audio`.
+- Acceptance: spec tasks 9.1–9.5. P12 then keeps only row retention (export is delivered here).
+- Depends on: P23.8
+
+### Future (from P23 scope, not scheduled)
+- Gemini / `gpt-audio` chunk mode as an alternative provider.
+- Search across transcripts; reading aids (copy, speaker filter, colours, side-by-side
+  translation).
+- Email notification; per-participant audio tracks.
+- Minutes of meeting, action items, people directory, calendar auto-join (see P9).
+
 ## Phase E — Scale-out (multi-server, when needed)
 Goal: run bots across many machines with a real job system.
 

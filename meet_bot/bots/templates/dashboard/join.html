@@ -1,0 +1,18 @@
+{% extends "dashboard/base.html" %}
+{% block title %}Join a meeting — Meet Bot{% endblock %}
+{% block content %}
+<h1>Join a meeting</h1>
+<form method="post" class="stack">
+  {% csrf_token %}
+  {{ form.non_field_errors }}
+  {% for field in form %}
+    <p>
+      <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+      {{ field }}
+      {% if field.help_text %}<span class="hint">{{ field.help_text }}</span>{% endif %}
+      {% for error in field.errors %}<span class="msg error">{{ error }}</span>{% endfor %}
+    </p>
+  {% endfor %}
+  <button type="submit">Send the bot</button>
+</form>
+{% endblock %}

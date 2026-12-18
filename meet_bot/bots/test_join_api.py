@@ -6,6 +6,7 @@ from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient, APITestCase
 
+from bots.test_join_service import allow_callback_urls
 from bots.models import Bot, Meeting
 from bots.test_auth_helpers import authenticate
 
@@ -40,7 +41,9 @@ class AuthenticatedJoinTestCase(APITestCase):
         self.addCleanup(patcher.stop)
 
     def join(self, body: dict):
-        return self.client.post(JOIN_URL, body, format="json")
+        # The bot process is spawned on transaction commit; run those callbacks.
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.client.post(JOIN_URL, body, format="json")
 
     def assert_nothing_created(self, meetings: int = 0, bots: int = 0) -> None:
         self.assertEqual(Meeting.objects.count(), meetings)
@@ -59,11 +62,25 @@ class JoinApiTests(AuthenticatedJoinTestCase):
         self.assertEqual(body["role"], "transcriber")   # first bot for the meeting
         for key in ("transcript_url", "live_url", "talk_url"):
             self.assertIn(key, body)
+        meeting = Meeting.objects.get()
+        self.assertEqual(body["meeting"], meeting.object_id)
+        self.assertEqual(body["occurrence_outcome"], "created")
+        self.assertEqual(body["occurrence_index"], 1)
+        self.assertEqual(body["occurrence_date"], meeting.occurrence_date.isoformat())
+        self.assertEqual(body["title"], "")
+        self.assertIsInstance(body["warnings"], list)
+        base = f"/api/meetings/{meeting.object_id}"
+        self.assertEqual(body["final_transcript_url"], f"{base}/final-transcript/")
+        self.assertEqual(body["best_transcript_url"], f"{base}/best-transcript/")
+        self.assertEqual(body["processing_url"], f"{base}/processing/")
+        self.assertEqual(body["dashboard_url"], f"/dashboard/meetings/{meeting.object_id}/")
 
     def test_second_bot_same_url_becomes_listener(self):
-        self.join({"meeting_url": MEET_URL})
+        first = self.join({"meeting_url": MEET_URL}).json()
         r = self.join({"meeting_url": MEET_URL})
         self.assertEqual(r.json()["role"], "listener")
+        self.assertEqual(r.json()["occurrence_outcome"], "joined")
+        self.assertEqual(r.json()["meeting"], first["meeting"])
 
     def test_speaking_bot_with_valid_config_is_created(self):
         r = self.join({"meeting_url": MEET_URL, "can_speak": True})
@@ -282,6 +299,109 @@ class BotResponseShapeTests(AuthenticatedJoinTestCase):
         body = self.client.get("/api/bots/").json()
         rows = body["results"] if isinstance(body, dict) else body
         self.assertEqual(rows[0]["voice"], {"state": "gave_up", "last_error": "timeout"})
+
+
+@override_settings(**VALID_VOICE, TRANSCRIPT_ALLOWED_LANGUAGES=["en", "hi", "fr", "de", "es", "it"],
+                   TRANSCRIPT_ENABLED=True, TRANSCRIPT_LLM_API_KEY="")
+class JoinOptionsTests(AuthenticatedJoinTestCase):
+    """Occurrence options on the join API (post-meeting-llm-transcript Req 17.1, 17.2, 17.4)."""
+
+    def test_options_are_stored_on_the_occurrence(self):
+        # A callback URL needs the signing secret and a public host since task 7.4.
+        with allow_callback_urls():
+            r = self.join({"meeting_url": MEET_URL, "title": "Standup",
+                           "post_process": False, "translate_to": ["HI", "fr"],
+                           "language_hints": ["en"],
+                           "callback_url": "https://hooks.example.test/done"})
+        self.assertEqual(r.status_code, 201, r.content)
+        meeting = Meeting.objects.get()
+        self.assertEqual(r.json()["title"], "Standup")
+        self.assertEqual(meeting.title, "Standup")
+        self.assertFalse(meeting.post_process)
+        self.assertEqual(meeting.options, {"translate_to": ["hi", "fr"], "language_hints": ["en"],
+                                           "callback_urls": ["https://hooks.example.test/done"]})
+
+    def test_later_join_merges_options(self):
+        self.join({"meeting_url": MEET_URL, "post_process": False, "translate_to": ["hi"]})
+        r = self.join({"meeting_url": MEET_URL, "title": "Late title", "post_process": True,
+                       "translate_to": ["fr", "hi"]})
+        self.assertEqual(r.status_code, 201, r.content)
+        meeting = Meeting.objects.get()
+        self.assertTrue(meeting.post_process)
+        self.assertEqual(meeting.options["translate_to"], ["hi", "fr"])
+        self.assertEqual(meeting.title, "Late title")
+
+    def test_post_process_defaults_to_transcript_enabled(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled), override_settings(TRANSCRIPT_ENABLED=enabled):
+                url = f"https://meet.google.com/abc-defg-{'xy' if enabled else 'zw'}z"
+                r = self.join({"meeting_url": url})
+                self.assertEqual(r.status_code, 201, r.content)
+                self.assertEqual(Meeting.objects.get(object_id=r.json()["meeting"]).post_process,
+                                 enabled)
+
+    def test_unknown_language_is_400_naming_the_code(self):
+        r = self.join({"meeting_url": MEET_URL, "translate_to": ["xx"]})
+        self.assertEqual(r.status_code, 400, r.content)
+        self.assertIn("xx", str(r.json()["translate_to"]))
+        r = self.join({"meeting_url": MEET_URL, "language_hints": ["en", "qq"]})
+        self.assertEqual(r.status_code, 400, r.content)
+        self.assertIn("qq", str(r.json()["language_hints"]))
+        self.assert_nothing_created()
+
+    def test_title_too_long_is_400(self):
+        r = self.join({"meeting_url": MEET_URL, "title": "t" * 201})
+        self.assertEqual(r.status_code, 400)
+        self.assert_nothing_created()
+
+    def test_merge_past_the_cap_is_400_and_creates_no_bot(self):
+        self.join({"meeting_url": MEET_URL, "translate_to": ["en", "hi", "fr"]})
+        self.mock_spawn.reset_mock()
+        r = self.join({"meeting_url": MEET_URL, "translate_to": ["de", "es", "it"]})
+        self.assertEqual(r.status_code, 400, r.content)
+        self.assertIn("translate_to", r.json())
+        self.assert_nothing_created(meetings=1, bots=1)
+        self.assertEqual(Meeting.objects.get().options["translate_to"], ["en", "hi", "fr"])
+
+    def test_missing_api_key_gives_a_post_processing_warning(self):
+        r = self.join({"meeting_url": MEET_URL})
+        self.assertEqual(r.status_code, 201)
+        warnings = r.json()["warnings"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("post_processing", warnings[0])
+        self.assertIn("TRANSCRIPT_LLM_API_KEY", warnings[0])
+
+    @override_settings(TRANSCRIPT_LLM_API_KEY="sk-test-not-real")
+    def test_no_warning_with_api_key_or_without_post_process(self):
+        self.assertEqual(self.join({"meeting_url": MEET_URL}).json()["warnings"], [])
+        with override_settings(TRANSCRIPT_LLM_API_KEY=""):
+            other = "https://meet.google.com/abc-defg-xyz"
+            body = self.join({"meeting_url": other, "post_process": False}).json()
+        self.assertEqual(body["warnings"], [])
+
+
+@override_settings(**VALID_VOICE)
+class SpawnOnCommitTests(AuthenticatedJoinTestCase):
+    def test_spawn_waits_for_the_commit(self):
+        with self.captureOnCommitCallbacks(execute=False) as callbacks:
+            r = self.client.post(JOIN_URL, {"meeting_url": MEET_URL}, format="json")
+        self.assertEqual(r.status_code, 201)
+        self.mock_spawn.assert_not_called()       # not before the commit
+        self.assertEqual(len(callbacks), 1)
+        callbacks[0]()
+        self.mock_spawn.assert_called_once()
+        self.assertEqual(self.mock_spawn.call_args.args[0].object_id, r.json()["object_id"])
+
+    def test_rejected_join_registers_no_spawn(self):
+        meeting = Meeting.objects.create(meeting_url=MEET_URL)
+        Bot.objects.create(meeting=meeting, role=Bot.Role.TRANSCRIBER, state=Bot.State.JOINED,
+                           can_speak=True, last_heartbeat=timezone.now())
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            r = self.client.post(JOIN_URL, {"meeting_url": MEET_URL, "can_speak": True},
+                                 format="json")
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(callbacks, [])
+        self.mock_spawn.assert_not_called()
 
 
 @override_settings(**VALID_VOICE)

@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Bot, Meeting, Participant, Recording, Utterance
+from .models import Bot, Job, Meeting, Participant, Recording, Utterance
 
 
 @admin.register(Meeting)
@@ -41,3 +41,19 @@ class RecordingAdmin(admin.ModelAdmin):
                     "started_at", "meeting", "bot")
     list_filter = ("state",)
     search_fields = ("object_id", "meeting_key", "file_path", "meeting__meeting_url")
+
+
+@admin.register(Job)
+class JobAdmin(admin.ModelAdmin):
+    """Read-only view of the post-processing queue; only the JobQueue changes jobs."""
+
+    list_display = ("id", "kind", "status", "meeting", "ref", "attempts", "run_after",
+                    "worker_id", "finished_at")
+    list_filter = ("kind", "status")
+    search_fields = ("ref", "meeting__object_id", "worker_id")
+
+    def has_add_permission(self, request) -> bool:
+        return False
+
+    def has_change_permission(self, request, obj=None) -> bool:
+        return False

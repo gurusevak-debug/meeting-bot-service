@@ -21,6 +21,8 @@ from django.utils import timezone
 
 from bots.bot_controller.bot_controller import elect_and_create_bot
 from bots.models import Bot, Meeting
+from bots.recordings import meeting_storage_key
+from bots.services.join import JoinRequest, join_meeting
 
 NUM_SEEDS = 200
 MEETING_URL = "https://meet.google.com/abc-defg-hij"
@@ -82,16 +84,29 @@ def _add_bots(rng: random.Random, meeting: Meeting) -> None:
         )
 
 
-def _role_for(can_speak: bool) -> str:
-    """Run one request in a savepoint, capture its role, then roll the savepoint back."""
-    role = None
+def _role_for(can_speak: bool) -> tuple[str | None, str | None]:
+    """Run one request in a savepoint, capture (role, occurrence outcome), then roll back.
+
+    The wrapper and the Join_Service must agree, so both are exercised: the role comes from
+    `elect_and_create_bot`, the outcome from `join_meeting` on the same state.
+    """
+    role = outcome = None
     try:
         with transaction.atomic():
             role = elect_and_create_bot(MEETING_URL, name="Probe", can_speak=can_speak).role
             raise _Rollback
     except _Rollback:
         pass
-    return role
+    try:
+        with transaction.atomic():
+            result = join_meeting(JoinRequest(MEETING_URL, name="Probe", can_speak=can_speak))
+            if result.bot.role != role:
+                raise AssertionError(f"join_meeting gave {result.bot.role}, wrapper gave {role}")
+            outcome = result.outcome
+            raise _Rollback
+    except _Rollback:
+        pass
+    return role, outcome
 
 
 class RoleIndependentOfCanSpeakPropertyTest(TestCase):
@@ -106,7 +121,7 @@ class RoleIndependentOfCanSpeakPropertyTest(TestCase):
                     bots_before = Bot.objects.count()
                     meetings_before = Meeting.objects.count()
                     active = Meeting.objects.filter(
-                        meeting_url=MEETING_URL, state=Meeting.State.ACTIVE
+                        meeting_key=meeting_storage_key(MEETING_URL), state=Meeting.State.ACTIVE
                     ).first()
                     # Precondition: no live speaking bot, so the speaking request can't conflict.
                     self.assertTrue(active is None or active.live_speaking_bot() is None)
@@ -117,6 +132,8 @@ class RoleIndependentOfCanSpeakPropertyTest(TestCase):
                     self.assertEqual(Meeting.objects.count(), meetings_before)
                     role_silent = _role_for(can_speak=False)
 
-                    self.assertIn(role_speaking, Bot.Role.values)
+                    self.assertIn(role_speaking[0], Bot.Role.values)
+                    self.assertIn(role_speaking[1], ("created", "joined", "reopened"))
+                    # Same role AND same occurrence outcome, whatever can_speak says.
                     self.assertEqual(role_speaking, role_silent)
                     transaction.set_rollback(True)  # clean slate for the next seed

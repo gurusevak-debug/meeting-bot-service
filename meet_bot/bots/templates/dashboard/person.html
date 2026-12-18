@@ -1,0 +1,78 @@
+{% extends "dashboard/base.html" %}
+{% load display %}
+{% block title %}{{ participant }} — Meet Bot{% endblock %}
+{% block content %}
+<h1>{{ participant }}{% if participant.is_bot %} <span class="hint">(bot)</span>{% endif %}</h1>
+<p><a href="{% url 'dashboard:meeting' meeting.object_id %}?tab=people">Back to the people of this meeting</a></p>
+
+{% if roster_row %}
+<ul>
+  <li>Presence: {{ roster_row.presence_ms|duration }} over
+    {{ roster_row.presence_intervals|length }} interval(s)</li>
+  <li>Talk time: {{ roster_row.talk_ms|duration }} in {{ roster_row.turns }} turn(s)
+    ({{ roster_row.talk_share }} of the spoken time)</li>
+  {% if roster_row.never_spoke %}<li><span class="flag">never spoke</span></li>{% endif %}
+</ul>
+{% endif %}
+
+{% if turns %}
+<table>
+  <caption>Speaker turns of {{ participant }} in the current transcript version</caption>
+  <thead><tr>
+    <th scope="col">Time</th><th scope="col">Duration</th><th scope="col">Sources</th>
+    <th scope="col">Confidence</th><th scope="col">Flags</th><th scope="col">Audio</th>
+    <th scope="col">Text</th><th scope="col">Audio check</th>
+  </tr></thead>
+  <tbody>
+  {% for turn in turns %}
+    <tr>
+      <td>{{ turn.start_ms|clock }}</td>
+      <td>{{ turn.duration_ms|duration }}</td>
+      <td>{{ turn.sources|join:"+" }}</td>
+      <td>{{ turn.confidence }}</td>
+      <td>{% if turn.overlapping %}<span class="flag">overlapping</span>{% endif %}
+          {% if turn.ambiguous_name %}<span class="flag">ambiguous name</span>{% endif %}
+          {% if turn.start_kind == "raw" or turn.end_kind == "raw" %}<span class="flag">raw boundary</span>{% endif %}</td>
+      <td>{% if turn.audio_available %}
+            <audio controls preload="none" src="{{ turn.clip_url }}"
+                   aria-label="Audio of the turn at {{ turn.start_ms|clock }}"></audio>
+          {% else %}<span class="hint">audio deleted</span>{% endif %}</td>
+      <td>{% for line in turn.lines %}{{ line.text }}{% if line.suspect %}
+            <span class="flag">suspect</span>{% endif %}<br>{% empty %}-{% endfor %}</td>
+      <td>
+        {% for check in turn.checks %}
+          <span class="hint">{{ check.model }}: similarity {{ check.similarity }}</span><br>
+          {% if check.differs %}<span class="flag">differs from audio check</span><br>{% endif %}
+          {{ check.text|default:"(no text)" }}
+        {% empty %}
+          {% if turn.audio_available %}
+          <form method="post" action="{% url 'dashboard:check-turn' meeting.object_id %}">
+            {% csrf_token %}
+            <input type="hidden" name="turn" value="{{ turn.turn }}">
+            <input type="hidden" name="participant" value="{{ participant.pk }}">
+            <button type="submit">Check against the audio</button>
+          </form>
+          {% else %}<span class="hint">-</span>{% endif %}
+        {% endfor %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p>No speaker turns for this person in the current transcript version.</p>
+{% endif %}
+
+{% if lines %}
+<h2>Transcript lines</h2>
+<table>
+  <caption>Lines attributed to {{ participant }}</caption>
+  <thead><tr><th scope="col">Time</th><th scope="col">Text</th></tr></thead>
+  <tbody>
+  {% for row in lines %}
+    <tr><td>{{ row.line.start_ms|clock }}</td><td>{{ row.text }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

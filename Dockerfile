@@ -25,6 +25,14 @@ RUN wget -q -O /tmp/chrome.deb \
 RUN printf 'pcm.!default {\n  type pulse\n}\nctl.!default {\n  type pulse\n}\n' \
       > /etc/asound.conf
 
+# 2.55) PulseAudio must never exit on its own. The daemon outlives every bot, and bots are
+#       started minutes or hours after the container. A daemon that idles out (the upstream
+#       default is 20 s) takes the virtual mic, the capture sink, the recording AND - because
+#       Chrome's media stack wedges on a dead PulseAudio - the bot's ability to get into the
+#       meeting at all. This sets the default for *any* daemon in this image, including one
+#       autospawned by a client; `docker-entrypoint.sh` also passes the flags explicitly.
+RUN printf 'exit-idle-time = -1\nflat-volumes = no\n' >> /etc/pulse/daemon.conf
+
 # 2.6) Chrome policy: explicitly allow audio capture. Without this, Chrome's WebRTC
 #      layer can silently never open a capture stream from our virtual mic even
 #      though PulseAudio and the permission auto-accept flag are both already working

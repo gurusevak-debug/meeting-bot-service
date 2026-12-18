@@ -1,0 +1,20 @@
+{% load display %}
+{% if progress.active %}
+<section aria-label="Transcript progress">
+  {% if progress.stale %}
+    <p class="msg error">This transcript job has been queued since
+      {{ progress.job.run_after|local_dt }} and no worker has picked it up. Start the
+      transcript worker (<code>docker compose up -d worker</code> /
+      <code>manage.py run_transcript_worker</code>); if it keeps exiting, check
+      <code>TRANSCRIPT_LLM_API_KEY</code> in <code>.env</code> - the worker refuses to
+      start without it while <code>TRANSCRIPT_ENABLED</code> is true.</p>
+  {% endif %}
+  <p>Phase: <strong>{{ progress.phase }}</strong>
+    {% if progress.units_total %}· unit {{ progress.units_done }} of {{ progress.units_total }}{% endif %}
+    {% if progress.eta_seconds %}· about {{ progress.eta_seconds|seconds_left }} left{% endif %}</p>
+  <progress max="100" value="{{ progress.percent }}">{{ progress.percent }}%</progress>
+  {% if progress.last_error %}<p class="msg warning">Last error: {{ progress.last_error }}</p>{% endif %}
+</section>
+{% elif state == "failed" %}
+<p class="msg error">The last transcript job failed. Use Reprocess on the Processing tab.</p>
+{% endif %}

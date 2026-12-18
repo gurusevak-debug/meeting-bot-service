@@ -7,29 +7,39 @@ voice path may break caption saving.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import os
+import shutil
+import socket
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 from django.conf import settings
-from django.db import close_old_connections, connection, transaction
+from django.db import close_old_connections, transaction
+from django.db.models import Exists, OuterRef
 from django.utils import timezone
 
 from bots.google_meet.google_meet_adapter import GoogleMeetAdapter
 from bots.live.audio_inject import AudioInjector
 from bots.live.meeting_recorder import CHANNELS as RECORDING_CHANNELS
 from bots.live.meeting_recorder import MeetingRecorder
+from bots.live.record_mix import RecordMix
 from bots.live.screen_streamer import ScreenStreamer, find_free_ports
 from bots.livekit_bridge.bridge import LiveKitBridge
 from bots.livekit_bridge.config import BridgeConfig, capture_sink_name
 from bots.livekit_bridge.pulse import NullSink
 from bots.livekit_bridge.token_source import token_source_for
-from bots.models import Bot, Meeting, Recording
+from bots.models import Bot, Job, Meeting, Recording
 from bots.recordings import (meeting_storage_key, recording_relative_path,
                              resolve_recording_path)
+# SpeakingBotConflict is re-exported here for existing callers and tests.
+from bots.services.join import JoinRequest, SpeakingBotConflict, join_meeting  # noqa: F401
+from bots.services.occurrences import lock_meeting_key
+from bots.transcription.jobs import JobQueue
 
+from .activity_recorder import ActivityRecorder
+from .alone import AloneDetector, humans
 from .caption_tracker import CaptionTracker
 from .closed_caption_manager import ClosedCaptionManager
 from .transcript_store import TranscriptStore, flag_bot_participant
@@ -40,74 +50,88 @@ logger = logging.getLogger(__name__)
 # Voice_Status states after which nothing more is expected from the bridge (Req 6.14).
 TERMINAL_VOICE_STATES = frozenset({"stopped", "gave_up", "unavailable"})
 
+# 2-miss exit rule (design §2.3): one is_in_meeting() False can be a DOM glitch while Meet
+# re-renders its toolbar, so the bot re-checks after this pause and leaves only on 2 in a row.
+EXIT_RECHECK_SECONDS = 1.0
+EXIT_MISSES = 2
+# tick() callbacks during long adapter waits heartbeat at most this often (well under the
+# 5 s staleness budget, without a DB write per retry).
+TICK_HEARTBEAT_SECONDS = 1.0
+# How often the people list is read for leave-when-alone (design §2.3). Listeners read
+# less often: they have nothing else to do with the list, and each read opens a panel.
+PEOPLE_READ_SECONDS_TRANSCRIBER = 15.0
+PEOPLE_READ_SECONDS_LISTENER = 30.0
+# A transcriber re-reads its role from the DB this often: if a listener took over while it
+# was stalled, it demotes itself within one check (Req 2.7).
+ROLE_CHECK_SECONDS = 5.0
+# A listener looks for a live transcriber this often (design §2.4).
+TAKEOVER_CHECK_SECONDS = 5.0
+# While waiting for admission, log what is on screen this often (a blank page means
+# Chrome is wedged, not that the host is slow).
+LOBBY_REPORT_SECONDS = 30.0
+# enable_captions timeout at promotion (shorter than at first admission, design §2.3).
+PROMOTE_CAPTIONS_TIMEOUT_SECONDS = 30
+# Recording.timing_version for recordings whose started_at is taken right before the
+# recorder starts (Req 4.1).
+RECORDING_TIMING_VERSION = 2
 
-class SpeakingBotConflict(Exception):
-    """A live speaking bot already holds the meeting's speaking claim (Req 3.2)."""
 
-    def __init__(self, existing_object_id: str) -> None:
-        self.existing_object_id = existing_object_id
-        super().__init__(f"Meeting already has a live speaking bot: {existing_object_id}")
-
-
-def _meeting_url_lock_key(meeting_url: str) -> int:
-    """Stable signed 64-bit key for pg_advisory_xact_lock, derived from the URL."""
-    return int.from_bytes(hashlib.sha256(meeting_url.encode()).digest()[:8], "big", signed=True)
+def _existing_ancestor(path: Path) -> Path:
+    """`path` or its nearest existing parent (RECORDINGS_DIR may not exist yet)."""
+    for candidate in (path, *path.parents):
+        if candidate.exists():
+            return candidate
+    return path
 
 
-def _lock_meeting_url(meeting_url: str) -> None:
-    """Serialize bot creators for one meeting URL until the surrounding transaction ends.
+def claim_transcriber(bot: Bot) -> bool:
+    """Try to make `bot` (a listener) the occurrence's transcriber; True if it won.
 
-    A row lock on Meeting isn't enough: the first creators for a new URL have no row to lock.
-    - PostgreSQL: transaction-scoped advisory lock keyed on the URL.
-    - SQLite: no-op; settings use transaction_mode=IMMEDIATE, so atomic() already holds the
-      single writer lock before the existence checks run.
-    - Anything else: refuse rather than run without race protection (Req 3.5).
+    Runs under the Meeting_Key lock and re-checks for a live transcriber inside it, so of
+    several listeners claiming at once exactly one wins (Req 2.4, 2.5). Old (stalled or dead)
+    transcribers lose the role here, so a resumed one demotes itself (Req 2.7). The speaking
+    claim (`can_speak`) is not touched (Req 2.8).
     """
-    vendor = connection.vendor
-    if vendor == "sqlite":
-        return
-    if vendor == "postgresql":
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [_meeting_url_lock_key(meeting_url)])
-        return
-    raise NotImplementedError(f"Meeting URL locking is not implemented for database '{vendor}'")
+    with transaction.atomic():
+        lock_meeting_key(bot.meeting.meeting_key)
+        meeting = Meeting.objects.get(pk=bot.meeting_id)
+        if meeting.state != Meeting.State.ACTIVE or meeting.has_active_transcriber():
+            return False
+        now = timezone.now()
+        won = Bot.objects.filter(pk=bot.pk, role=Bot.Role.LISTENER).update(
+            role=Bot.Role.TRANSCRIBER, promoted_at=now, updated_at=now) == 1
+        if won:
+            meeting.bots.filter(role=Bot.Role.TRANSCRIBER).exclude(pk=bot.pk).update(
+                role=Bot.Role.LISTENER, demoted_at=now, updated_at=now)
+    return won
 
 
-@transaction.atomic
+def end_reason_for_exit(kind: str | None) -> str:
+    """Map adapter.exit_kind() to an end reason; anything unclassifiable is connection_lost."""
+    if kind == Bot.EndReason.MEETING_ENDED:
+        return Bot.EndReason.MEETING_ENDED
+    return Bot.EndReason.CONNECTION_LOST
+
+
 def elect_and_create_bot(meeting_url: str, name: str = "Meet Bot",
                          can_speak: bool = False) -> Bot:
-    """
-    Find (or start) the active meeting for this URL and create a bot with the right role.
+    """Thin wrapper over the Join_Service, kept for existing callers and tests.
 
-    The FIRST live bot for an active meeting becomes the TRANSCRIBER; later ones become
-    LISTENERs, regardless of can_speak (Req 3.7). A speaking request is refused with
-    SpeakingBotConflict when a live speaking bot already exists (Req 3.1, 3.2, 3.6, 3.8).
+    The first live bot of the occurrence becomes the TRANSCRIBER, later ones LISTENERs,
+    regardless of can_speak; a second live speaking bot raises SpeakingBotConflict.
     """
-    _lock_meeting_url(meeting_url)
-    meeting, _created = Meeting.objects.get_or_create(
-        meeting_url=meeting_url, state=Meeting.State.ACTIVE
-    )
-    if can_speak:
-        existing = meeting.live_speaking_bot()
-        if existing is not None:
-            raise SpeakingBotConflict(existing.object_id)
-    role = Bot.Role.LISTENER if meeting.has_active_transcriber() else Bot.Role.TRANSCRIBER
-    # Stamp an initial heartbeat so this freshly-created bot counts as "alive" right away.
-    bot = Bot.objects.create(
-        meeting=meeting, name=name, role=role, can_speak=can_speak,
-        last_heartbeat=timezone.now(),
-    )
-    logger.info("Created %s bot %s for meeting %s", role, bot.object_id, meeting.object_id)
-    return bot
+    return join_meeting(JoinRequest(meeting_url=meeting_url, name=name,
+                                    can_speak=can_speak)).bot
 
 
 class BotController:
     """
     Runs ONE bot from start to finish:
-      JOINING -> vmic (+ meet_out_<id> for speaking bots and recording transcribers) ->
-      browser -> join -> JOINED -> wait for admission -> (transcriber: start recording) ->
-      (speaking: start the LiveKit bridge) ->
-      (transcriber: captions loop | listener: heartbeat loop) ->
+      JOINING -> vmic (+ meet_out_<id> for speaking bots and, with recording on, every
+      bot) -> browser -> join -> JOINED -> wait for admission ->
+      (transcriber: start recording) -> (speaking: start the LiveKit bridge) ->
+      (transcriber: enable captions) -> one meeting loop for both roles, where a listener
+      can be promoted and a transcriber demoted (design §2.3, §2.4) ->
       cleanup (every step runs even if an earlier one fails) -> ENDED / FAILED.
 
     `adapter_factory` lets tests inject a FAKE adapter so the whole flow runs without a
@@ -138,7 +162,21 @@ class BotController:
         # Meeting audio recording (transcribers only, P22).
         self._recorder: MeetingRecorder | None = None
         self._recording: Recording | None = None
+        self._record_mix: RecordMix | None = None   # speaking transcribers only (Req 4.8)
         self._failed = False
+        # Why the run ended (Bot.EndReason value); written by _finish. "" = not decided.
+        self._end_reason: str = ""
+        self._last_heartbeat_at = float("-inf")
+        # Meeting loop state (design §2.3, §2.4); all times are module time.time().
+        self._captions_on = False
+        self._next_role_check = float("-inf")
+        self._next_takeover_check = float("-inf")
+        self._no_transcriber_since: float | None = None
+        self._next_people_read = float("-inf")
+        self._lobby_evidence_taken = False
+        # Live speaker activity and attendance capture (transcribers only, Req 3).
+        self._activity: ActivityRecorder | None = None
+        self._next_activity_tick = float("-inf")
 
     def _default_adapter(self) -> GoogleMeetAdapter:
         return GoogleMeetAdapter(self.meeting.meeting_url, self.bot.name)
@@ -163,15 +201,17 @@ class BotController:
             self._debug_screenshot(adapter, "joined")
             self._start_screen_stream(adapter)
             self._start_audio_server()
-            if self.bot.role == Bot.Role.TRANSCRIBER:
-                self._transcribe(adapter)
-            else:
-                self._listen(adapter)
+            self._end_reason = self._attend(adapter)
+        except KeyboardInterrupt:
+            # SIGINT, or SIGTERM via run_bot's handler: a clean stop with full cleanup.
+            logger.info("Bot %s stopped", self.bot.object_id)
+            self._end_reason = Bot.EndReason.STOPPED
         except Exception:
             logger.exception("Bot %s failed", self.bot.object_id)
             self._debug_screenshot(adapter, "failed")
             # FAILED is written by _finish, AFTER the captions are flushed (Req 2.5).
             self._failed = True
+            self._end_reason = Bot.EndReason.ERROR
             raise
         finally:
             self._cleanup(adapter)
@@ -180,26 +220,39 @@ class BotController:
         """Every step runs even if an earlier one raises (Req 5.10, 5.12, 2.5)."""
         steps: tuple[Callable[[], None], ...] = (
             self._stop_livekit_bridge,      # <= 15 s, before the sinks it uses go away (Req 5.9)
-            self._stop_recording,           # parec reads meet_out_<id>.monitor: stop it first
+            self._stop_recording,           # parec reads the mix / meet_out monitor: stop first
+            self._remove_record_mix,        # rec_mix_<id> + loopbacks, before their sources go
             self._remove_capture_sink,      # meet_out_<id>
             self._stop_audio_server,        # AudioInjector.stop() unloads vmic + remap source
             self._stop_screen_stream,
             self._save_final_captions,      # before the final state (Req 2.5)
+            self._close_activity,           # after the flush, before leaving (Req 3.9)
             adapter.leave,
             self._close_voice_status,       # drain; ensure a terminal voice state (Req 6.14)
             self._finish,                   # ENDED, or FAILED if run() raised
+            self._enqueue_finish_check,     # last: the worker decides (Req 5.6)
         )
+        self._run_steps("cleanup", steps)
+
+    def _run_steps(self, phase: str, steps: tuple[Callable[[], None], ...]) -> None:
+        """Run every step even if an earlier one raises; log each failure with context."""
         for step in steps:
             try:
                 step()
             except Exception:
-                logger.exception("Bot %s: cleanup step %s failed", self.bot.object_id,
+                logger.exception("Bot %s: %s step %s failed", self.bot.object_id, phase,
                                  getattr(step, "__name__", repr(step)))
 
     def _heartbeat(self) -> None:
         """Stamp 'I'm still alive' so a killed bot can be told apart from a live one."""
+        self._last_heartbeat_at = time.time()
         self.bot.last_heartbeat = timezone.now()
         self.bot.save(update_fields=["last_heartbeat", "updated_at"])
+
+    def _tick_heartbeat(self) -> None:
+        """tick() for long adapter waits: heartbeat at most once per TICK_HEARTBEAT_SECONDS."""
+        if time.time() - self._last_heartbeat_at >= TICK_HEARTBEAT_SECONDS:
+            self._heartbeat()
 
     def _debug_screenshot(self, adapter: GoogleMeetAdapter, label: str) -> None:
         """Best-effort: save a PNG of the bot's screen to /tmp for debugging join issues."""
@@ -221,61 +274,430 @@ class BotController:
         heartbeat) until admitted or out of time. Nothing voice-related runs in the lobby,
         so a never-admitted bot makes zero LiveKit contact (Req 6.2, 6.3).
         """
+        next_report = time.time() + LOBBY_REPORT_SECONDS
         while time.time() < deadline:
             self._heartbeat()
             if adapter.is_in_meeting():
                 return True
+            if time.time() >= next_report:
+                next_report = time.time() + LOBBY_REPORT_SECONDS
+                self._report_lobby(adapter)
             time.sleep(self.poll_seconds)
         return False
 
+    def _report_lobby(self, adapter: GoogleMeetAdapter) -> None:
+        """Log what the bot sees while it waits, so a stuck lobby explains itself.
+
+        Without this, "never admitted" covers two very different causes - nobody let the
+        bot in, or Chrome rendered nothing - and they are indistinguishable afterwards.
+        """
+        page_state = getattr(adapter, "page_state", None)
+        if page_state is None:
+            logger.info("Bot %s is still waiting to be admitted", self.bot.object_id)
+            return
+        try:
+            state = page_state()
+        except Exception as exc:
+            logger.warning("Bot %s: the page state could not be read (%s)",
+                           self.bot.object_id, type(exc).__name__)
+            return
+        logger.warning("Bot %s is waiting to be admitted; page: %s", self.bot.object_id,
+                       state)
+        if self._lobby_evidence_taken:
+            return
+        self._lobby_evidence_taken = True
+        # One screenshot and one DOM dump, the first time only: if the bot really is in the
+        # call and only our selectors disagree, these name the control we are missing.
+        self._debug_screenshot(adapter, "lobby")
+        dump = getattr(adapter, "dump_dom", None)
+        if dump is not None:
+            dump(f"/tmp/meetbot_{self.bot.object_id}_lobby_dom.json")
+        if not state.get("text_len"):
+            logger.error("Bot %s: Chrome is showing a blank page, so this is not the host "
+                         "keeping us out. Check PulseAudio (a dead daemon wedges Chrome's "
+                         "media stack) and the Xvfb display.", self.bot.object_id)
+
     def _on_admitted(self, adapter: GoogleMeetAdapter) -> None:
         """Runs once, the first time is_in_meeting() is True (shared by both roles)."""
+        logger.info("Bot %s was admitted to the meeting", self.bot.object_id)
+        self._dismiss_overlays(adapter)
+        self._mark_occurrence_started()
         self._debug_screenshot(adapter, "in_meeting")
-        adapter.ensure_unmuted()
+        adapter.ensure_unmuted(tick=self._tick_heartbeat)
         self._start_recording()              # transcribers only; never raises
         if self.bot.can_speak:
             # Meet captions the agent's voice under the bot's name; flag it as a bot.
             flag_bot_participant(self.meeting, self.bot.name)   # Req 2.7, 2.8
             self._start_livekit_bridge()     # exactly once (Req 6.1); never raises
 
-    def _transcribe(self, adapter: GoogleMeetAdapter) -> None:
+    def _dismiss_overlays(self, adapter: GoogleMeetAdapter) -> None:
+        """Close Meet's join-time toasts (e.g. "Camera not found"). Never raises.
+
+        A container has no camera, so Meet shows that toast exactly where the captions
+        dialog opens; clearing it on admission keeps the later clicks clean and the live
+        view readable.
+        """
+        dismiss = getattr(adapter, "dismiss_overlays", None)
+        if dismiss is None:
+            return
+        try:
+            dismiss()
+        except Exception:
+            logger.exception("Bot %s: the join-time overlays could not be dismissed",
+                             self.bot.object_id)
+
+    def _mark_occurrence_started(self) -> None:
+        """Set Meeting.started_at at the first admission of any of its bots (Req 1.10).
+
+        A conditional update, so later admissions (other bots, takeovers) never move it.
+        Never raises: the transcript matters more than this timestamp.
+        """
+        try:
+            close_old_connections()
+            now = timezone.now()
+            Meeting.objects.filter(pk=self.meeting.pk, started_at__isnull=True).update(
+                started_at=now, updated_at=now)
+        except Exception:
+            logger.exception("Bot %s: could not set the occurrence start time",
+                             self.bot.object_id)
+
+    def _admit(self, adapter: GoogleMeetAdapter) -> float | None:
+        """Wait for admission and run the admission steps; returns the deadline or None."""
         deadline = time.time() + self.max_seconds
         if not self._wait_until_in_meeting(adapter, deadline):
             logger.warning("Bot %s was never admitted to the meeting", self.bot.object_id)
-            return
+            return None
         self._on_admitted(adapter)
-        if not adapter.enable_captions():
-            # No STT fallback (Req 2.10): stay in the meeting, heartbeat only (Req 2.11).
-            logger.error("Bot %s: captions could not be enabled; no transcript will be saved",
-                         self.bot.object_id)
-            self._idle_loop(adapter, deadline)
+        return deadline
+
+    def _attend(self, adapter: GoogleMeetAdapter) -> str:
+        """Admission, then the meeting loop for whichever role the bot has; the end reason."""
+        deadline = self._admit(adapter)
+        if deadline is None:
+            return Bot.EndReason.NEVER_ADMITTED
+        if self.bot.role == Bot.Role.TRANSCRIBER:
+            # The recording already started in _on_admitted (P22 order kept).
+            self._captions_on = self._enable_captions(adapter, timeout=None)
+            self._start_activity(adapter)
+        return self._meeting_loop(adapter, deadline)
+
+    def _enable_captions(self, adapter: GoogleMeetAdapter, timeout: int | None) -> bool:
+        """Turn Meet captions on, heart-beating during the wait. False = heartbeat-only.
+
+        There is no STT fallback (Req 2.10): without captions the transcriber stays in the
+        meeting, still recording, but saves no transcript (Req 2.11).
+        """
+        kwargs = {"tick": self._tick_heartbeat}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        if adapter.enable_captions(**kwargs):
+            return True
+        logger.error("Bot %s: captions could not be enabled; no transcript will be saved",
+                     self.bot.object_id)
+        # Same evidence as a stuck lobby: which controls the page really has.
+        dump = getattr(adapter, "dump_dom", None)
+        if dump is not None:
+            dump(f"/tmp/meetbot_{self.bot.object_id}_captions_dom.json")
+        self._debug_screenshot(adapter, "no_captions")
+        return False
+
+    def _read_captions_once(self, adapter: GoogleMeetAdapter) -> None:
+        """Read the caption rows once: save the transcript, then record the activity.
+
+        The same rows feed both, so activity capture costs no extra DOM round trip, and it
+        runs last so a capture problem can never come between a caption and its row
+        (Req 3.12, 3.14).
+        """
+        rows = adapter.read_captions()
+        for event in self.tracker.observe(rows):
+            self.manager.upsert_caption(event)
+        self.manager.process()
+        self._capture("captions", lambda: self._activity.observe_captions(rows))
+
+    def _meeting_loop(self, adapter: GoogleMeetAdapter, deadline: float) -> str:
+        """Stay in the meeting until the deadline or 2 misses in a row; return the end reason.
+
+        One loop for both roles (design §2.3), so promotion and demotion are plain state
+        changes: a transcriber reads captions once per poll and re-checks its DB role every
+        ROLE_CHECK_SECONDS; a listener only heartbeats and watches for a missing transcriber.
+        The people list is read every 15 s (transcriber) / 30 s (listener); with no human
+        for LEAVE_WHEN_ALONE_SECONDS (or none within the initial wait) the bot leaves with
+        `alone` (Req 1.5, 1.8). Unknown readings never make it leave (Req 1.9).
+        """
+        misses = 0
+        alone = AloneDetector(getattr(settings, "LEAVE_WHEN_ALONE_SECONDS", 120),
+                              getattr(settings, "LEAVE_WHEN_ALONE_INITIAL_SECONDS", 900),
+                              started_at=time.time())
+        if self._next_people_read == float("-inf"):
+            self._next_people_read = time.time()   # no admission snapshot: read at once
+        while True:
+            if time.time() >= deadline:
+                return Bot.EndReason.MAX_DURATION
+            if not adapter.is_in_meeting():
+                misses += 1
+                if misses >= EXIT_MISSES:
+                    return self._exit_reason(adapter)
+                time.sleep(EXIT_RECHECK_SECONDS)
+                continue
+            misses = 0
+            self._heartbeat()
+            self._tick_role(adapter, time.time())
+            if self._tick_people(adapter, alone, time.time()):
+                logger.info("Bot %s is alone in the meeting; leaving", self.bot.object_id)
+                return Bot.EndReason.ALONE
+            self._idle(adapter, self.poll_seconds)
+
+    def _tick_role(self, adapter: GoogleMeetAdapter, now: float) -> None:
+        """The role-specific part of one loop iteration."""
+        if self.bot.role != Bot.Role.TRANSCRIBER:
+            self._tick_takeover(adapter, now)
+            return
+        if now >= self._next_role_check:
+            self._next_role_check = now + ROLE_CHECK_SECONDS
+            if self._db_role() == Bot.Role.LISTENER:   # someone took over during a stall
+                self._demote(adapter)
+                return
+        if self._captions_on:
+            self._read_captions_once(adapter)
+
+    def _tick_people(self, adapter: GoogleMeetAdapter, alone: AloneDetector,
+                     now: float) -> bool:
+        """Read the people list when due; True when the bot should leave for being alone.
+
+        One read serves both users of the list: attendance capture (Req 3.6) and
+        leave-when-alone (Req 1.5). A transcriber therefore reads it even when
+        leave-when-alone is switched off.
+        """
+        if now < self._next_people_read:
+            return False
+        if not alone.enabled and self._activity is None:
+            return False
+        self._next_people_read = now + self._people_read_seconds()
+        reading = self._read_people(adapter)
+        self._capture("people", lambda: self._activity.observe_people(reading))   # Req 3.8
+        if not alone.enabled:
+            return False
+        try:
+            alone.observe(self._humans_in(reading), now)
+            return alone.should_leave(now)
+        except Exception:
+            logger.exception("Bot %s: the leave-when-alone check failed; staying in the "
+                             "meeting", self.bot.object_id)
+            return False
+
+    # ---- takeover and demotion (design §2.4) ------------------------------------------
+    def _db_role(self) -> str | None:
+        close_old_connections()
+        return Bot.objects.filter(pk=self.bot.pk).values_list("role", flat=True).first()
+
+    def _tick_takeover(self, adapter: GoogleMeetAdapter, now: float) -> None:
+        """Every TAKEOVER_CHECK_SECONDS: claim the role once no live transcriber has been
+        seen for TRANSCRIBER_TAKEOVER_SECONDS (Req 2.4)."""
+        if now < self._next_takeover_check:
+            return
+        self._next_takeover_check = now + TAKEOVER_CHECK_SECONDS
+        close_old_connections()
+        if self.meeting.has_active_transcriber():
+            self._no_transcriber_since = None
+            return
+        if self._no_transcriber_since is None:
+            self._no_transcriber_since = now
+        wait = int(getattr(settings, "TRANSCRIBER_TAKEOVER_SECONDS", 60))
+        if now - self._no_transcriber_since >= wait and claim_transcriber(self.bot):
+            self._promote(adapter)
+
+    def _promote(self, adapter: GoogleMeetAdapter) -> None:
+        """Won the claim: captions (with heartbeats), activity, then a new Recording (Req 2.6).
+
+        The capture sink already exists (every media bot gets one, design §2.1), so the
+        recording starts without restarting Chrome.
+        """
+        logger.info("Bot %s: no live transcriber; taking over", self.bot.object_id)
+        self.bot.role = Bot.Role.TRANSCRIBER
+        self._no_transcriber_since = None
+        self._next_role_check = time.time() + ROLE_CHECK_SECONDS
+        self._captions_on = self._enable_captions(adapter,
+                                                  timeout=PROMOTE_CAPTIONS_TIMEOUT_SECONDS)
+        self._start_activity(adapter)
+        self._start_recording()
+
+    def _demote(self, adapter: GoogleMeetAdapter) -> None:
+        """Lost the role during a stall: keep what was saved, stop capturing (Req 2.7).
+
+        Captions are flushed once here; the cleanup flush later finds nothing pending, so
+        nothing is saved twice. The recording is closed conditionally (the sweeper may have
+        recovered it meanwhile). Captions stay on in Meet's UI, which is harmless.
+        """
+        logger.warning("Bot %s: another bot took over transcribing; continuing as listener",
+                       self.bot.object_id)
+        self._run_steps("demotion", (self._save_final_captions, self._stop_activity,
+                                     self._stop_recording, self._remove_record_mix))
+        self.bot.role = Bot.Role.LISTENER
+        self._captions_on = False
+        self._no_transcriber_since = None
+        self._next_takeover_check = time.time() + TAKEOVER_CHECK_SECONDS
+
+    # ---- live speaker activity (Req 3, design §3.2) ------------------------------------
+    def _start_activity(self, adapter: GoogleMeetAdapter) -> None:
+        """Start speaker-activity capture (transcribers only). Never raises (Req 3.12).
+
+        Takes an immediate people reading so everyone already in the call is recorded with
+        `joined_before_bot` (Req 3.8). The capture is pure evidence: any failure here leaves
+        captions and recording untouched.
+        """
+        if self._activity is not None:
+            return
+        recorder: ActivityRecorder | None = None
+        try:
+            recorder = ActivityRecorder(
+                self.meeting, self.bot,
+                tile_signal=bool(getattr(settings, "MEET_TILE_SIGNAL", True)))
+            recorder.start()
+            self._activity = recorder
+            self._next_activity_tick = float("-inf")
+        except Exception:
+            logger.exception("Bot %s: speaker activity capture could not be started; "
+                             "captions and recording are unaffected", self.bot.object_id)
+            self._activity = None
+            self._abandon_activity(recorder)
+            return
+        # Snapshot who is already in the call right now (Req 3.8), before the first caption
+        # read can attribute anyone. It counts as this period's people read, so the loop
+        # does not open the People panel again straight away.
+        reading = self._read_people(adapter)
+        self._capture("the admission snapshot",
+                      lambda: recorder.observe_people(reading, admission=True))
+        self._next_people_read = time.time() + self._people_read_seconds()
+
+    def _abandon_activity(self, recorder: ActivityRecorder | None) -> None:
+        """Make sure a half-started recorder's writer thread cannot outlive the bot."""
+        if recorder is None:
             return
         try:
-            while adapter.is_in_meeting() and time.time() < deadline:
-                self._heartbeat()
-                for event in self.tracker.observe(adapter.read_captions()):
-                    self.manager.upsert_caption(event)
-                self.manager.process()
-                time.sleep(self.poll_seconds)
-        except KeyboardInterrupt:
-            logger.info("Transcriber stopped by user")
+            recorder.abandon()
+        except Exception:
+            logger.exception("Bot %s: the activity writer thread could not be stopped",
+                             self.bot.object_id)
 
-    def _listen(self, adapter: GoogleMeetAdapter) -> None:
-        deadline = time.time() + self.max_seconds
-        if not self._wait_until_in_meeting(adapter, deadline):
-            logger.warning("Bot %s was never admitted to the meeting", self.bot.object_id)
+    def _stop_activity(self) -> None:
+        """Stop speaker-activity capture (demotion and cleanup). Never raises."""
+        recorder, self._activity = self._activity, None
+        if recorder is None:
             return
-        self._on_admitted(adapter)
-        self._idle_loop(adapter, deadline)
-
-    def _idle_loop(self, adapter: GoogleMeetAdapter, deadline: float) -> None:
-        """Stay in the meeting, refreshing the heartbeat, until we leave or time runs out."""
         try:
-            while adapter.is_in_meeting() and time.time() < deadline:
-                self._heartbeat()
-                time.sleep(self.poll_seconds)
-        except KeyboardInterrupt:
-            logger.info("Bot %s stopped by user", self.bot.object_id)
+            recorder.close()
+        except Exception:
+            logger.exception("Bot %s: closing speaker activity capture failed",
+                             self.bot.object_id)
+            self._abandon_activity(recorder)   # the thread must not outlive the cleanup
+
+    def _close_activity(self) -> None:
+        """Cleanup step: close capture after the caption flush, before leaving (Req 3.9)."""
+        self._stop_activity()
+
+    def _tick_activity(self, adapter: GoogleMeetAdapter, now: float) -> None:
+        """Read the speaking tiles when due (Req 3.2). Never raises."""
+        recorder = self._activity
+        if recorder is None or now < self._next_activity_tick:
+            return
+        self._next_activity_tick = now + self._activity_tick_seconds()
+        if not getattr(settings, "MEET_TILE_SIGNAL", True):
+            return
+        read_activity = getattr(adapter, "read_activity", None)
+        if read_activity is None:
+            return
+        try:
+            snapshot = read_activity()
+        except Exception as exc:
+            logger.warning("Bot %s: reading the speaking tiles failed (%s)",
+                           self.bot.object_id, type(exc).__name__)
+            return
+        self._capture("tiles", lambda: recorder.observe_tiles(snapshot))
+
+    def _capture(self, label: str, call: Callable[[], None]) -> None:
+        """Hand one reading to the activity recorder. Never raises (Req 3.12, Property 17).
+
+        The recorder swallows its own errors; this second guard means even a bug in the
+        recorder itself cannot reach the caption loop.
+        """
+        if self._activity is None:
+            return
+        try:
+            call()
+        except Exception:
+            logger.exception("Bot %s: recording %s activity failed; captions and recording "
+                             "are unaffected", self.bot.object_id, label)
+
+    def _activity_tick_seconds(self) -> float:
+        return float(getattr(settings, "ACTIVITY_TICK_SECONDS", 0.3))
+
+    def _idle(self, adapter: GoogleMeetAdapter, seconds: float) -> None:
+        """Wait out one loop iteration, reading the speaking tiles every tick (Req 3.2)."""
+        if self._activity is None:
+            time.sleep(seconds)
+            return
+        deadline = time.time() + seconds
+        while True:
+            now = time.time()
+            if now >= deadline:
+                return
+            time.sleep(min(self._activity_tick_seconds(), deadline - now))
+            self._tick_activity(adapter, time.time())
+
+    def _people_read_seconds(self) -> float:
+        """Transcribers read people every 15 s (presence needs it later), listeners 30 s."""
+        if self.bot.role == Bot.Role.TRANSCRIBER:
+            return PEOPLE_READ_SECONDS_TRANSCRIBER
+        return PEOPLE_READ_SECONDS_LISTENER
+
+    def _count_humans(self, adapter: GoogleMeetAdapter) -> int | None:
+        """One people read turned into a human count (kept for callers and tests)."""
+        return self._humans_in(self._read_people(adapter))
+
+    def _read_people(self, adapter: GoogleMeetAdapter) -> object | None:
+        """One people reading, or None when it cannot be read. Never raises.
+
+        A fake/older adapter without read_people and a read error both give None, which
+        never makes the bot leave (Req 1.9) and is not a presence miss (Req 3.6).
+        """
+        read_people = getattr(adapter, "read_people", None)
+        if read_people is None:
+            return None
+        try:
+            return read_people()
+        except Exception as exc:
+            logger.warning("Bot %s: could not read the participant list (%s)",
+                           self.bot.object_id, type(exc).__name__)
+            return None
+
+    def _humans_in(self, reading: object | None) -> int | None:
+        """Humans in `reading`, or None when unknown. Never raises (captions come first)."""
+        if reading is None:
+            return None
+        try:
+            close_old_connections()
+            # Re-read every time: bots join the occurrence (and get flagged) while we run.
+            bot_names = Bot.objects.filter(meeting_id=self.meeting.pk).values_list(
+                "name", flat=True)
+            flagged = self.meeting.participants.filter(is_bot=True).values_list(
+                "full_name", "uuid")
+            flagged_names = [name for pair in flagged for name in pair if name]
+            return humans(reading, list(bot_names), flagged_names)
+        except Exception as exc:
+            logger.warning("Bot %s: could not count the people in the meeting (%s); not "
+                           "leaving for being alone", self.bot.object_id, type(exc).__name__)
+            return None
+
+    def _exit_reason(self, adapter: GoogleMeetAdapter) -> str:
+        """Classify why the bot is out of the meeting from the exit page (design §2.3)."""
+        try:
+            kind = adapter.exit_kind()
+        except Exception:
+            logger.exception("Bot %s: could not classify the exit page", self.bot.object_id)
+            kind = None
+        reason = end_reason_for_exit(kind)
+        logger.info("Bot %s is out of the meeting (%s)", self.bot.object_id, reason)
+        return reason
 
     # ---- live view + Talk_In ----------------------------------------------------------
     def _start_screen_stream(self, adapter: GoogleMeetAdapter) -> None:
@@ -352,13 +774,15 @@ class BotController:
         """Create meet_out_<id> so Chrome plays the meeting into it. Must run before Chrome.
 
         The sink is shared by the LiveKit bridge (speaking bots) and the meeting recorder
-        (transcribers). Never raises. Without a sink Chrome stays muted; a voice problem
+        (whichever bot is the transcriber at the time). Never raises. Without a sink Chrome stays muted; a voice problem
         publishes voice=unavailable (naming the sink or settings, never values).
         """
         if not self.enable_media:
             return
         voice_config = self._voice_config() if self.bot.can_speak else None
-        record = self._should_record()
+        # Every bot gets the sink when recording is on, listeners included, so a promoted
+        # listener can record without restarting Chrome (design §2.1, Req 2.3).
+        record = self._recording_enabled()
         if voice_config is None and not record:
             return
         sink = NullSink(capture_sink_name(self.bot.object_id))
@@ -371,9 +795,9 @@ class BotController:
             if voice_config is not None:
                 self._voice_unavailable(f"capture sink {sink.name} could not be created")
             if record:
-                logger.error("Bot %s: no meeting audio recording (capture sink %s could not "
-                             "be created); captions are still saved", self.bot.object_id,
-                             sink.name)
+                logger.error("Bot %s: no meeting audio recording possible (capture sink %s "
+                             "could not be created); captions are still saved",
+                             self.bot.object_id, sink.name)
             return
         self._capture_sink = sink
         self._livekit_config = voice_config
@@ -451,37 +875,111 @@ class BotController:
         self._voice_status = None
 
     # ---- meeting audio recording (P22) ------------------------------------------------
+    def _recording_enabled(self) -> bool:
+        """Recording is possible for this bot at all (media on and RECORDING_ENABLED)."""
+        return self.enable_media and bool(getattr(settings, "RECORDING_ENABLED", False))
+
     def _should_record(self) -> bool:
-        """Only the transcriber records, so N bots in one meeting make one recording."""
-        return (self.enable_media and self.bot.role == Bot.Role.TRANSCRIBER
-                and bool(getattr(settings, "RECORDING_ENABLED", False)))
+        """Only the CURRENT transcriber records, so N bots in one meeting make one recording
+        at a time; a promoted listener records, a demoted transcriber stops."""
+        return self._recording_enabled() and self.bot.role == Bot.Role.TRANSCRIBER
 
     def _start_recording(self) -> None:
-        """Record meet_out_<id>.monitor once admitted. Never raises (captions come first)."""
+        """Record the meeting audio once admitted (or promoted). Never raises (Req 4.11).
+
+        A speaking transcriber records rec_mix_<id>.monitor (meeting + its own voice,
+        Req 4.8); everyone else, or a failed mix, records meet_out_<id>.monitor (Req 4.9).
+        Below RECORDING_MIN_FREE_MB free nothing is recorded (Req 4.10).
+        """
         if self._recorder is not None or self._capture_sink is None or not self._should_record():
             return
-        started_at = timezone.now()
-        key = meeting_storage_key(self.meeting.meeting_url)
-        relative = recording_relative_path(key, self.meeting.object_id, self.bot.object_id,
-                                           started_at)
-        sample_rate = int(getattr(settings, "RECORDING_SAMPLE_RATE", 16000))
         recorder: MeetingRecorder | None = None
         try:
-            recorder = MeetingRecorder(self._capture_sink.monitor,
-                                       resolve_recording_path(relative), sample_rate=sample_rate)
+            if self._low_disk():
+                return
+            monitor, includes_bot_audio = self._recording_source()
+            key = meeting_storage_key(self.meeting.meeting_url)
+            sample_rate = int(getattr(settings, "RECORDING_SAMPLE_RATE", 16000))
+            started_at = timezone.now()   # right before the recorder starts (Req 4.1)
+            relative = recording_relative_path(key, self.meeting.object_id,
+                                               self.bot.object_id, started_at)
+            recorder = MeetingRecorder(monitor, resolve_recording_path(relative),
+                                       sample_rate=sample_rate)
             recorder.start()
             close_old_connections()
             self._recording = Recording.objects.create(
                 meeting=self.meeting, bot=self.bot, meeting_key=key, file_path=relative,
                 sample_rate=sample_rate, channels=RECORDING_CHANNELS, started_at=started_at,
+                host=socket.gethostname(), timing_version=RECORDING_TIMING_VERSION,
+                includes_bot_audio=includes_bot_audio,
             )
             self._recorder = recorder
-            logger.info("Bot %s: recording meeting audio to %s", self.bot.object_id, relative)
+            logger.info("Bot %s: recording %s to %s", self.bot.object_id, monitor, relative)
         except Exception:
             logger.exception("Bot %s: could not start the meeting audio recording; captions "
                              "are still saved", self.bot.object_id)
             if recorder is not None:
                 recorder.stop()
+            self._remove_record_mix()
+
+    def _recording_source(self) -> tuple[str, bool]:
+        """(monitor to record, includes_bot_audio). The mix is for speaking transcribers."""
+        assert self._capture_sink is not None
+        capture_monitor = self._capture_sink.monitor
+        if not self.bot.can_speak or self._audio is None:
+            return capture_monitor, False
+        if self._record_mix is None:
+            self._record_mix = RecordMix(self.bot.object_id)
+        try:
+            monitor = self._record_mix.create(capture_monitor,
+                                              f"{self._audio.sink_name}.monitor")
+        except Exception:
+            # create() handles pactl failures itself; this covers a bug in the mix. The
+            # meeting audio still gets recorded, without the bot's own voice (Req 4.9).
+            logger.exception("Bot %s: the recording mix failed; recording the meeting audio "
+                             "only", self.bot.object_id)
+            self._remove_record_mix()
+            return capture_monitor, False
+        if not self._record_mix.includes_bot_audio:
+            logger.warning("Bot %s: the recording will not include the bot's own voice; "
+                           "captions and the voice bridge are unaffected", self.bot.object_id)
+        return monitor, self._record_mix.includes_bot_audio
+
+    def _low_disk(self) -> bool:
+        """True (and Meeting.flags["recording_skipped"]="low_disk") below the free-space floor.
+
+        An unreadable free-space figure does not block recording: the recorder's own errors
+        are handled anyway, and a false "low disk" would lose audio for nothing.
+        """
+        minimum_mb = int(getattr(settings, "RECORDING_MIN_FREE_MB", 1024))
+        try:
+            free = shutil.disk_usage(_existing_ancestor(Path(settings.RECORDINGS_DIR))).free
+        except OSError as exc:
+            logger.warning("Bot %s: could not read free space in RECORDINGS_DIR (%s); "
+                           "recording anyway", self.bot.object_id, exc)
+            return False
+        if free >= minimum_mb * 1024 * 1024:
+            return False
+        logger.error("Bot %s: only %d MB free in RECORDINGS_DIR (minimum %d MB); not "
+                     "recording, captions are still saved", self.bot.object_id,
+                     free // (1024 * 1024), minimum_mb)
+        self._flag_meeting("recording_skipped", "low_disk")
+        return True
+
+    def _flag_meeting(self, name: str, value: str) -> None:
+        """Merge one key into Meeting.flags without overwriting concurrent writers' keys."""
+        close_old_connections()
+        with transaction.atomic():
+            meeting = Meeting.objects.select_for_update().get(pk=self.meeting.pk)
+            meeting.flags = {**(meeting.flags or {}), name: value}
+            meeting.save(update_fields=["flags", "updated_at"])
+        self.meeting.flags = meeting.flags
+
+    def _remove_record_mix(self) -> None:
+        """Unload rec_mix_<id> and its loopbacks (after the recorder stopped). Never raises."""
+        mix, self._record_mix = self._record_mix, None
+        if mix is not None:
+            mix.remove()
 
     def _stop_recording(self) -> None:
         """Finish the WAV and close its Recording row (before the capture sink goes away)."""
@@ -492,9 +990,11 @@ class BotController:
         recording, self._recording = self._recording, None
         if recording is not None:
             close_old_connections()
-            recording.mark_finished(result.duration_ms, result.size_bytes)
-            logger.info("Bot %s: recording %s %s (%s ms)", self.bot.object_id,
-                        recording.object_id, recording.state, result.duration_ms)
+            # Conditional close (Req 5.11): if the sweeper already recovered the row,
+            # mark_finished warns and leaves it alone.
+            if recording.mark_finished(result.duration_ms, result.size_bytes):
+                logger.info("Bot %s: recording %s %s (%s ms)", self.bot.object_id,
+                            recording.object_id, recording.state, result.duration_ms)
 
     # ---- end of run -------------------------------------------------------------------
     def _save_final_captions(self) -> None:
@@ -503,14 +1003,57 @@ class BotController:
             self.manager.upsert_caption(event)
         self.manager.flush()
 
+    def _final_end_reason(self) -> str:
+        """The end reason set by run(); a failed run without one counts as `error`."""
+        reason = getattr(self, "_end_reason", "")
+        if not reason and getattr(self, "_failed", False):
+            reason = Bot.EndReason.ERROR
+        return reason
+
     def _finish(self) -> None:
-        """Write the final state (after the caption flush) and end an empty meeting."""
-        self._set_state(Bot.State.FAILED if self._failed else Bot.State.ENDED)
-        still_active = self.meeting.bots.exclude(
-            state__in=[Bot.State.ENDED, Bot.State.FAILED]
-        ).exists()
-        if not still_active and self.meeting.state != Meeting.State.ENDED:
-            self.meeting.state = Meeting.State.ENDED
-            self.meeting.ended_at = timezone.now()
-            self.meeting.save(update_fields=["state", "ended_at", "updated_at"])
+        """Write the final state and end reason (after the caption flush) and end an empty
+        meeting. Without a decided end reason the stored one is left unchanged."""
+        close_old_connections()
+        self.bot.state = Bot.State.FAILED if self._failed else Bot.State.ENDED
+        fields = ["state", "updated_at"]
+        reason = self._final_end_reason()
+        if reason:
+            self.bot.end_reason = reason
+            fields.append("end_reason")
+        self.bot.save(update_fields=fields)
+        logger.info("Bot %s -> %s (%s)", self.bot.object_id, self.bot.state,
+                    reason or "no end reason")
+        self._end_meeting_if_empty()
+
+    def _enqueue_finish_check(self) -> None:
+        """Ask the worker whether the meeting is finished: one insert, deduped by the queue.
+
+        Runs on every exit; the finish_check handler decides whether to transcribe. The bot
+        makes no model call and reads no audio. A DB error is logged and never undoes the
+        earlier cleanup steps (Req 5.6, 5.10).
+        """
+        try:
+            JobQueue().enqueue(Job.Kind.FINISH_CHECK, meeting=self.meeting)
+        except Exception:  # noqa: BLE001 - post-processing must never break bot cleanup
+            logger.exception("Bot %s: _enqueue_finish_check failed for meeting %s",
+                             self.bot.object_id, self.meeting.object_id)
+
+    def _end_meeting_if_empty(self) -> None:
+        """End the occurrence if no bot is left, judged on DB state under the key lock.
+
+        `self.meeting` is cached from start-up and may be stale: the occurrence can have been
+        stale-ended (keep its `ended_at`), reopened, or joined by a new bot meanwhile. The
+        lock serializes this with join_meeting, and the conditional update only touches an
+        ACTIVE occurrence with no unfinished bot.
+        """
+        with transaction.atomic():
+            lock_meeting_key(self.meeting.meeting_key)
+            now = timezone.now()
+            unfinished = Bot.objects.filter(meeting_id=OuterRef("pk")).exclude(
+                state__in=[Bot.State.ENDED, Bot.State.FAILED])
+            ended = Meeting.objects.filter(pk=self.meeting.pk, state=Meeting.State.ACTIVE) \
+                .exclude(Exists(unfinished)) \
+                .update(state=Meeting.State.ENDED, ended_at=now, updated_at=now)
+        self.meeting.refresh_from_db(fields=["state", "ended_at", "updated_at"])
+        if ended:
             logger.info("Meeting %s ended", self.meeting.object_id)

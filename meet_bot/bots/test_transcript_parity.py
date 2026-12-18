@@ -15,6 +15,7 @@ from bots.bot_controller.bot_controller import BotController, elect_and_create_b
 from bots.bot_controller.closed_caption_manager import ClosedCaptionManager
 from bots.bot_controller.transcript_store import TranscriptStore
 from bots.models import Bot, Meeting, Participant, Utterance
+from bots.test_bot_controller import skip_exit_recheck_pause
 
 
 def flag_bot_participant(meeting: Meeting, display_name: str) -> Participant:
@@ -218,8 +219,11 @@ class RowsAdapter:
     def join(self, timeout=30):
         pass
 
-    def enable_captions(self, timeout=60):
+    def enable_captions(self, timeout=60, tick=None):
         return True
+
+    def exit_kind(self):
+        return "meeting_ended"
 
     def is_in_meeting(self):
         self._calls += 1
@@ -231,7 +235,7 @@ class RowsAdapter:
     def read_captions(self):
         return self._rows.pop(0) if self._rows else []
 
-    def ensure_unmuted(self):
+    def ensure_unmuted(self, tick=None):
         pass
 
     def leave(self):
@@ -243,6 +247,9 @@ def row(speaker_id: str, text: str) -> dict:
 
 
 class ControllerFlushFailureTests(TestCase):
+    def setUp(self):
+        skip_exit_recheck_pause(self)
+
     def test_final_flush_survives_one_failing_save(self):
         bot = elect_and_create_bot("https://meet.google.com/flushfail", "Recorder")
         # poll 1: A speaks; poll 2: A's row disappears -> A-1 saved during process().
@@ -275,6 +282,9 @@ class ControllerFlushFailureTests(TestCase):
 
 
 class ControllerAdmissionFlagTests(TestCase):
+    def setUp(self):
+        skip_exit_recheck_pause(self)
+
     def test_speaking_bot_flags_existing_row_with_its_name_without_a_new_one(self):
         bot = elect_and_create_bot("https://meet.google.com/flagadmit", "Talker",
                                    can_speak=True)

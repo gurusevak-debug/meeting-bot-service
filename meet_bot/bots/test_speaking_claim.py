@@ -1,7 +1,8 @@
 """Speaking-bot claim: at most one live `can_speak` bot per active meeting (Requirement 3).
 
-Covers `elect_and_create_bot(..., can_speak=...)`, `SpeakingBotConflict`, `_lock_meeting_url`
-and `Meeting.live_speaking_bot()`. The threaded race test only runs on PostgreSQL; on SQLite the
+Covers `elect_and_create_bot(..., can_speak=...)` (a thin wrapper over
+`bots.services.join.join_meeting`), `SpeakingBotConflict`, `lock_meeting_key` and
+`Meeting.live_speaking_bot()`. The threaded race test only runs on PostgreSQL; on SQLite the
 serialization comes from `transaction_mode = "IMMEDIATE"`, which is asserted instead.
 """
 
@@ -19,10 +20,11 @@ from django.utils import timezone
 
 from bots.bot_controller.bot_controller import (
     SpeakingBotConflict,
-    _lock_meeting_url,
     elect_and_create_bot,
 )
 from bots.models import Bot, Meeting
+from bots.recordings import meeting_storage_key
+from bots.services.occurrences import lock_meeting_key
 
 URL = "https://meet.google.com/spk-test-abc"
 OTHER_URL = "https://meet.google.com/spk-test-xyz"
@@ -64,9 +66,10 @@ class SpeakingClaimTests(TestCase):
             "no_heartbeat": {"last_heartbeat": None},
             "stale_heartbeat": {"last_heartbeat": stale},
         }
-        for label, fields in cases.items():
+        for n, (label, fields) in enumerate(cases.items()):
             with self.subTest(label):
-                url = f"{URL}-{label}"
+                # A distinct Meet code per case: URL variants of one code share a meeting.
+                url = f"https://meet.google.com/spk-cas{'abcd'[n]}-abc"
                 old = elect_and_create_bot(url, "Old", can_speak=True)
                 Bot.objects.filter(pk=old.pk).update(**fields)
 
@@ -118,23 +121,33 @@ class SpeakingRoleTests(TestCase):
         self.assertEqual(speaker.role, listener.role)
 
 
-class LockMeetingUrlTests(TestCase):
-    def test_postgres_takes_advisory_xact_lock_with_stable_key(self) -> None:
+class LockMeetingKeyTests(TestCase):
+    def _postgres_lock_ids(self, key: str) -> list:
         wrapper = connections["default"]
         cursor = mock.MagicMock()
         cursor.__enter__.return_value = cursor
-        expected_key = int.from_bytes(
-            hashlib.sha256(URL.encode()).digest()[:8], "big", signed=True
-        )
-
         with mock.patch.object(wrapper, "vendor", "postgresql"), \
                 mock.patch.object(wrapper, "cursor", return_value=cursor):
-            _lock_meeting_url(URL)
-
+            lock_meeting_key(key)
         lock_calls = [c for c in cursor.execute.call_args_list
                       if "pg_advisory_xact_lock" in c.args[0]]
         self.assertEqual(len(lock_calls), 1)
-        self.assertEqual(list(lock_calls[0].args[1]), [expected_key])
+        return list(lock_calls[0].args[1])
+
+    def test_postgres_takes_advisory_xact_lock_with_stable_key(self) -> None:
+        key = meeting_storage_key(URL)
+        expected_key = int.from_bytes(
+            hashlib.sha256(key.encode()).digest()[:8], "big", signed=True
+        )
+        self.assertEqual(self._postgres_lock_ids(key), [expected_key])
+
+    def test_join_locks_on_the_meeting_key_so_url_variants_share_the_lock(self) -> None:
+        variants = [URL, URL.upper() + "/", URL + "?authuser=1"]
+        with mock.patch("bots.services.occurrences.lock_meeting_key") as lock:
+            for i, url in enumerate(variants):
+                elect_and_create_bot(url, f"Bot {i}")
+        self.assertEqual({c.args[0] for c in lock.call_args_list}, {meeting_storage_key(URL)})
+        self.assertEqual(Meeting.objects.count(), 1)
 
     @unittest.skipUnless(connection.vendor == "sqlite", "SQLite-only check")
     def test_sqlite_is_noop_with_immediate_transactions(self) -> None:
@@ -143,13 +156,13 @@ class LockMeetingUrlTests(TestCase):
             "IMMEDIATE",
         )
         with CaptureQueriesContext(connection) as queries:
-            _lock_meeting_url(URL)
+            lock_meeting_key(meeting_storage_key(URL))
         self.assertEqual(len(queries), 0)
 
     def test_other_vendor_raises_not_implemented(self) -> None:
         with mock.patch.object(connections["default"], "vendor", "oracle"):
             with self.assertRaises(NotImplementedError):
-                _lock_meeting_url(URL)
+                lock_meeting_key(meeting_storage_key(URL))
 
 
 @unittest.skipUnless(connection.vendor == "postgresql", "needs real row locking (PostgreSQL)")

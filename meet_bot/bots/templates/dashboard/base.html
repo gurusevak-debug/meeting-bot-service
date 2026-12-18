@@ -1,0 +1,35 @@
+{% load static %}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Meet Bot{% endblock %}</title>
+  <link rel="stylesheet" href="{% static 'dashboard/app.css' %}">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar">
+  <strong><a href="{% url 'dashboard:home' %}">Meet Bot</a></strong>
+  <nav aria-label="Main">
+    <a href="{% url 'dashboard:home' %}">Meetings</a>
+    <a href="{% url 'dashboard:join' %}">Join a meeting</a>
+  </nav>
+  {% if user.is_authenticated %}
+    <form method="post" action="{% url 'dashboard:logout' %}" class="inline">
+      {% csrf_token %}
+      <span class="who">{{ user.get_username }}</span>
+      <button type="submit">Sign out</button>
+    </form>
+  {% endif %}
+</header>
+
+{% if messages %}
+  <ul class="messages" role="status">
+    {% for message in messages %}<li class="msg {{ message.tags }}">{{ message }}</li>{% endfor %}
+  </ul>
+{% endif %}
+
+<main id="main">{% block content %}{% endblock %}</main>
+<script src="{% static 'dashboard/app.js' %}" defer></script>
+</body>
+</html>

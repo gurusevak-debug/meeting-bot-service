@@ -1,3 +1,5 @@
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import IntegrityError, transaction
 from django.db.models import QuerySet
 from rest_framework import viewsets
 from rest_framework.decorators import action
@@ -16,9 +18,14 @@ import sys
 from pathlib import Path
 from django.conf import settings
 
+from rest_framework.authentication import SessionAuthentication, TokenAuthentication
 from rest_framework.permissions import IsAuthenticated
 
+from .ranges import range_response
+from .transcript_views import TokenOrStaffSession
+
 from .livekit_bridge.config import voice_config_problems
+from .services.join import JoinRequest, SpeakingBotConflict, join_meeting, join_response_urls
 from .signing import make_access_token, verify_access_token
 
 logger = logging.getLogger(__name__)
@@ -142,7 +149,10 @@ class RecordingViewSet(viewsets.ReadOnlyModelViewSet):
     """
 
     serializer_class = RecordingSerializer
-    permission_classes = [IsAuthenticated]
+    # A staff Dashboard session may play the audio too (design §8); API clients still need
+    # a token, and anonymous requests get nothing.
+    authentication_classes = [TokenAuthentication, SessionAuthentication]
+    permission_classes = [IsAuthenticated, TokenOrStaffSession]
     lookup_field = "object_id"
     lookup_value_regex = r"[^/]+"
 
@@ -167,8 +177,9 @@ class RecordingViewSet(viewsets.ReadOnlyModelViewSet):
             raise Http404("Recording file not found.")
         if not path.is_file():
             raise Http404("Recording file not found.")
-        return FileResponse(path.open("rb"), as_attachment=True, filename=path.name,
-                            content_type="audio/wav")
+        # Byte ranges so <audio> can seek (Req 19.8); no Range header = the whole file.
+        return range_response(path, request.headers.get("Range"),
+                              content_type="audio/wav", filename=path.name)
 
 
 class BotViewSet(viewsets.ReadOnlyModelViewSet):
@@ -238,22 +249,46 @@ class BotViewSet(viewsets.ReadOnlyModelViewSet):
                 response._has_been_logged = True
                 return response
 
-        # 3) Create the bot row (role election + speaking claim). Lazy import keeps Selenium
-        #    out of the read-only API's startup path.
-        from bots.bot_controller.bot_controller import SpeakingBotConflict, elect_and_create_bot
+        # 3) Pick the occurrence, merge options, claim speaking, elect the role, create the
+        #    bot row. The process starts only once that transaction commits, so a rolled-back
+        #    join (400/409/500) never starts a bot.
+        join_request = JoinRequest(
+            meeting_url=data["meeting_url"], name=data["name"],
+            max_seconds=data["max_seconds"], can_speak=data["can_speak"],
+            title=data["title"], post_process=data["post_process"],
+            translate_to=tuple(data["translate_to"]),
+            language_hints=tuple(data["language_hints"]),
+            callback_url=data["callback_url"],
+        )
         try:
-            bot = elect_and_create_bot(data["meeting_url"], data["name"],
-                                       can_speak=data["can_speak"])
+            with transaction.atomic():
+                result = join_meeting(join_request)
+                bot = result.bot
+                transaction.on_commit(lambda: spawn_bot_process(bot, data["max_seconds"]))
         except SpeakingBotConflict as conflict:
             return Response({"detail": "Meeting already has a speaking bot.",
                              "speaking_bot": conflict.existing_object_id}, status=409)
+        except DjangoValidationError as exc:
+            return Response(exc.message_dict if hasattr(exc, "error_dict")
+                            else {"detail": exc.messages}, status=400)
+        except IntegrityError:
+            # The key lock should make this impossible; never hide a duplicate (design §1).
+            logger.exception("Join for %s hit an occurrence constraint", data["meeting_url"])
+            raise
 
-        # 4) Start the bot in its own background process.
-        spawn_bot_process(bot, data["max_seconds"])
-
-        # 5) Return the bot + helpful URLs (live/talk fill in once the bot is running).
+        # 4) Return the bot, its occurrence and helpful URLs (live/talk fill in once running).
+        meeting = result.meeting
         body = BotSerializer(bot).data
         access_token = make_access_token(bot.object_id)
+        body.update({
+            "title": meeting.title,
+            "occurrence_date": (meeting.occurrence_date.isoformat()
+                                if meeting.occurrence_date else None),
+            "occurrence_index": meeting.occurrence_index,
+            "occurrence_outcome": result.outcome,
+            "warnings": list(result.warnings),
+            **join_response_urls(meeting),
+        })
         body.update({
             "status_url": f"/api/bots/{bot.object_id}/",
             "transcript_url": f"/api/meetings/{bot.meeting.object_id}/transcript/",

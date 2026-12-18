@@ -27,3 +27,4 @@ class BotsConfig(AppConfig):
 
     def ready(self):
         connection_created.connect(_tune_sqlite)
+        from . import checks  # noqa: F401  (registers the settings range checks)

@@ -12,11 +12,12 @@ import os
 import subprocess
 from unittest import mock
 
+from django.db import DatabaseError
 from django.db.models.signals import post_save
 from django.test import TestCase, override_settings
 
 from bots.bot_controller.bot_controller import BotController, elect_and_create_bot
-from bots.models import Bot
+from bots.models import Bot, Job, Meeting
 from bots.test_livekit_wiring import (
     CTRL, TERMINAL_VOICE_STATES, VOICE_SETTINGS, ScriptedAdapter, VoiceFakesMixin,
 )
@@ -75,8 +76,10 @@ class FakePactl:
         return subprocess.CompletedProcess(args, 0, "", "")
 
     def modules_for(self, bot_object_id: str) -> dict[str, str]:
-        """Modules whose arguments reference meet_out_<id> or vmic_<id> (Req 5.10)."""
-        names = (f"meet_out_{bot_object_id}", f"vmic_{bot_object_id}")
+        """Modules whose arguments reference meet_out_<id>, vmic_<id> or rec_mix_<id>
+        (Req 5.10, 4.8)."""
+        names = (f"meet_out_{bot_object_id}", f"vmic_{bot_object_id}",
+                 f"rec_mix_{bot_object_id}")
         return {mid: a for mid, a in self.modules.items() if any(n in a for n in names)}
 
     def module_id_for(self, fragment: str) -> str:
@@ -149,6 +152,8 @@ class PulseLedgerMixin(VoiceFakesMixin):
             patches.append(mock.patch("bots.live.audio_inject.serve",
                                       return_value=FakeServer()))
             patches.append(mock.patch(CTRL + "find_free_ports", return_value=[12345]))
+        # Real-time runs: skip the 2-miss rule's 1 s recheck (see skip_exit_recheck_pause).
+        patches.append(mock.patch(CTRL + "EXIT_RECHECK_SECONDS", 0.0))
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -175,6 +180,21 @@ class CleanupPathTests(PulseLedgerMixin, TestCase):
         post_save.connect(record_final_state, sender=Bot, weak=False,
                           dispatch_uid="cleanup-final-state")
         self.addCleanup(post_save.disconnect, sender=Bot, dispatch_uid="cleanup-final-state")
+
+        # (bot state in the DB, meeting state, voice writer closed) at each Job insert.
+        self.job_inserts: list[tuple[str, str, str, bool]] = []
+
+        def record_job_insert(sender, instance, created=False, **_kwargs):
+            if not created:
+                return
+            self.events.append(f"job:{instance.kind}")
+            bot = Bot.objects.get(object_id=self.bot_object_id)
+            self.job_inserts.append((instance.kind, bot.state, instance.meeting.state,
+                                     bool(self.writer and self.writer.closed)))
+
+        post_save.connect(record_job_insert, sender=Job, weak=False,
+                          dispatch_uid="cleanup-job-insert")
+        self.addCleanup(post_save.disconnect, sender=Job, dispatch_uid="cleanup-job-insert")
 
     # ---- helpers -------------------------------------------------------------------
     def run_bot(self, *, can_speak=True, max_seconds=5.0, poll_seconds=0.0, expect_raise=None,
@@ -207,6 +227,20 @@ class CleanupPathTests(PulseLedgerMixin, TestCase):
         self.assertIsNotNone(self.writer)
         self.assertIn(self.writer.last_state, TERMINAL_VOICE_STATES, self.writer.published)
 
+    def assert_finish_check_enqueued_last(self, bot):
+        """One finish_check insert, after the final state, the leave and the voice drain."""
+        jobs = Job.objects.filter(kind=Job.Kind.FINISH_CHECK, meeting=bot.meeting)
+        self.assertEqual(jobs.count(), 1)
+        self.assertEqual([k for k, *_ in self.job_inserts], [Job.Kind.FINISH_CHECK])
+        _, bot_state, meeting_state, voice_closed = self.job_inserts[0]
+        self.assertEqual(bot_state, bot.state)                # _finish already ran
+        self.assertIn(bot_state, (Bot.State.ENDED, Bot.State.FAILED))
+        self.assertEqual(meeting_state, Meeting.State.ENDED)  # last bot ended the occurrence
+        if self.writer is not None:
+            self.assertTrue(voice_closed)
+        self.assertEqual(self.events[-1], "job:finish_check")
+        self.assertLess(self.events.index("leave"), self.events.index("job:finish_check"))
+
     def index_of(self, prefix: str, fragment: str) -> int:
         return next(i for i, e in enumerate(self.events)
                     if e.startswith(prefix) and fragment in e)
@@ -220,6 +254,7 @@ class CleanupPathTests(PulseLedgerMixin, TestCase):
         self.assert_final_state_after_flush(Bot.State.ENDED, 1)
         self.assert_voice_terminal()
         self.assertEqual(self.pactl.unexpected, [])        # no paplay / other playback
+        self.assert_finish_check_enqueued_last(bot)
 
     def test_never_admitted(self):
         bot, _ = self.run_bot(after=False, max_seconds=0.2, poll_seconds=0.01)
@@ -229,6 +264,7 @@ class CleanupPathTests(PulseLedgerMixin, TestCase):
         self.assert_final_state_after_flush(Bot.State.ENDED, 0)
         self.assert_voice_terminal()
         self.assertNotIn("connecting", self.voice_states())
+        self.assert_finish_check_enqueued_last(bot)
 
     def test_exception_during_join(self):
         bot, _ = self.run_bot(join_error=RuntimeError("join button missing"),
@@ -237,6 +273,7 @@ class CleanupPathTests(PulseLedgerMixin, TestCase):
         self.assert_no_modules_left(bot)
         self.assert_final_state_after_flush(Bot.State.FAILED, 0)
         self.assert_voice_terminal()
+        self.assert_finish_check_enqueued_last(bot)
 
     def test_exception_in_caption_loop_flushes_before_failed(self):
         bot, _ = self.run_bot(after=True, caption_script=["Hello there"], read_error_after=1,
@@ -246,6 +283,7 @@ class CleanupPathTests(PulseLedgerMixin, TestCase):
         # The caption read before the crash is saved, and FAILED is written only after that.
         self.assert_final_state_after_flush(Bot.State.FAILED, 1)
         self.assert_voice_terminal()
+        self.assert_finish_check_enqueued_last(bot)
 
     def test_max_seconds_elapsed(self):
         bot, _ = self.run_bot(after=True, caption_script=["Hello", "Hello everyone"],
@@ -254,12 +292,14 @@ class CleanupPathTests(PulseLedgerMixin, TestCase):
         self.assert_no_modules_left(bot)
         self.assert_final_state_after_flush(Bot.State.ENDED, 1)
         self.assert_voice_terminal()
+        self.assert_finish_check_enqueued_last(bot)
 
     def test_non_speaking_bot_unloads_vmic(self):
         bot, _ = self.run_bot(can_speak=False, in_meeting=[True] * 2)
         self.assertFalse(any(f"meet_out_{bot.object_id}" in e for e in self.events))
         self.assertTrue(any(e.startswith("load:") and f"vmic_{bot.object_id}" in e for e in self.events))
         self.assert_no_modules_left(bot)
+        self.assert_finish_check_enqueued_last(bot)
 
     # ---- order -------------------------------------------------------------------
     def test_order_is_bridge_stop_then_capture_sink_then_vmic(self):
@@ -326,3 +366,34 @@ class CleanupPathTests(PulseLedgerMixin, TestCase):
         self.assert_no_modules_left(bot)
         self.assert_final_state_after_flush(Bot.State.ENDED, 1)
         self.assert_voice_terminal()
+
+    # ---- finish hook (Req 5.6, 5.10) ---------------------------------------------
+    def test_finish_check_db_error_is_logged_and_earlier_steps_still_ran(self):
+        with mock.patch("bots.transcription.jobs.JobQueue.enqueue",
+                        side_effect=DatabaseError("db down")) as enqueue, \
+                self.assertLogs("bots", level="ERROR") as logs:
+            bot, _ = self.run_bot(in_meeting=[True] * 3,
+                                  caption_script=["Hello", "Hello everyone"])
+        enqueue.assert_called_once_with(Job.Kind.FINISH_CHECK, meeting=mock.ANY)
+        self.assertEqual(enqueue.call_args.kwargs["meeting"].pk, bot.meeting_id)
+        self.assertTrue(any("_enqueue_finish_check" in r.getMessage() and r.exc_info
+                            for r in logs.records), [r.getMessage() for r in logs.records])
+        self.assertEqual(bot.state, Bot.State.ENDED)
+        self.assert_no_modules_left(bot)
+        self.assert_final_state_after_flush(Bot.State.ENDED, 1)
+        self.assert_voice_terminal()
+        bot.meeting.refresh_from_db()
+        self.assertEqual(bot.meeting.state, Meeting.State.ENDED)
+        self.assertFalse(Job.objects.exists())
+
+    def test_finish_check_is_deduped_across_bots_of_one_occurrence(self):
+        first, _ = self.run_bot(can_speak=False, in_meeting=[True] * 2)
+        Meeting.objects.filter(pk=first.meeting_id).update(state=Meeting.State.ACTIVE)
+        listener = elect_and_create_bot(self.URL, "Listener")
+        self.assertEqual(listener.meeting_id, first.meeting_id)
+        self.bot_object_id = listener.object_id
+        adapter = ScriptedAdapter(self.events, in_meeting=[True] * 2)
+        BotController(listener.id, adapter_factory=lambda: adapter, poll_seconds=0.0,
+                      max_seconds=5.0, enable_media=True).run()
+        self.assertEqual(Job.objects.filter(kind=Job.Kind.FINISH_CHECK,
+                                            meeting_id=first.meeting_id).count(), 1)

@@ -1,0 +1,181 @@
+{% extends "dashboard/base.html" %}
+{% load display %}
+{% block title %}{{ meeting.title|default:meeting.meeting_key }} — Meet Bot{% endblock %}
+{% block content %}
+<h1>{{ meeting.title|default:meeting.meeting_key }}</h1>
+<p class="hint">
+  <a href="{% url 'dashboard:series' meeting.meeting_key %}">{{ meeting.meeting_key }}</a>
+  · {{ meeting.occurrence_date|default:"-" }} #{{ meeting.occurrence_index }}
+  · {{ meeting.started_at|local_dt }} · {{ duration_ms|duration }}
+</p>
+<p>
+  {% if previous %}<a href="{% url 'dashboard:meeting' previous.object_id %}">&larr; Previous occurrence</a>{% endif %}
+  {% if following %}<a href="{% url 'dashboard:meeting' following.object_id %}">Next occurrence &rarr;</a>{% endif %}
+</p>
+
+<div data-poll="{% url 'dashboard:partial-meeting-state' meeting.object_id %}" data-interval="5000"
+     data-state-region="1">
+  {% include "dashboard/partials/meeting_state.html" %}
+</div>
+<p role="status" aria-live="polite" id="announce"></p>
+
+{% if newer_available %}
+  <p class="msg warning">A newer transcript version ({{ newest_version.version }}) is available.
+    <a href="?version={{ newest_version.version }}">Show it</a></p>
+{% endif %}
+
+<div data-poll="{% url 'dashboard:partial-progress' meeting.object_id %}" data-interval="5000">
+  {% include "dashboard/partials/progress.html" %}
+</div>
+
+{% if session_links %}
+<h2>Live bots</h2>
+<ul>
+  {% for link in session_links %}
+    <li>
+      <strong>{{ link.bot.name }}</strong>
+      ({{ link.bot.role }}{% if link.bot.role == 'transcriber' %} — records the transcript{% endif %},
+      {{ link.bot.state }}{% if link.bot.can_speak %}, can speak{% endif %})
+      <br>
+      <a href="{{ link.session_url }}" target="_blank" rel="noopener">Watch the screen and talk</a>
+      · <a href="{{ link.live_url }}" target="_blank" rel="noopener">Screen only</a>
+      · <a href="{{ link.talk_url }}" target="_blank" rel="noopener">Microphone only</a>
+      <br><span class="hint">These links are signed for this bot and expire after an hour;
+        reload this page for a fresh one.</span>
+    </li>
+  {% endfor %}
+</ul>
+{% endif %}
+
+{% if recordings %}
+<h2>Audio</h2>
+{% for recording in recordings %}
+  <audio controls preload="none" data-rec="{{ recording.object_id }}"
+         src="/api/recordings/{{ recording.object_id }}/audio/"></audio>
+  <span class="hint">{{ recording.duration_ms|duration }} · {{ recording.state }} ·
+    integrity {{ recording.integrity }}</span>
+{% endfor %}
+{% endif %}
+
+<nav class="tabs" aria-label="Transcript views">
+  <a href="?tab=transcript{% if language %}&lang={{ language }}{% endif %}" {% if tab == 'transcript' %}aria-current="page"{% endif %}>Transcript</a>
+  <a href="?tab=captions" {% if tab == 'captions' %}aria-current="page"{% endif %}>Captions</a>
+  <a href="?tab=people" {% if tab == 'people' %}aria-current="page"{% endif %}>People</a>
+  <a href="?tab=processing" {% if tab == 'processing' %}aria-current="page"{% endif %}>Processing</a>
+</nav>
+
+{% if tab == 'captions' %}
+  <h2>Captions</h2>
+  <div data-poll="{% url 'dashboard:partial-captions' meeting.object_id %}" data-interval="5000">
+    {% include "dashboard/partials/captions.html" %}
+  </div>
+{% elif tab == 'people' %}
+  <h2>People</h2>
+  <table>
+    <caption>Everyone seen in this occurrence, with presence and talk time</caption>
+    <thead><tr>
+      <th scope="col">Name</th><th scope="col">Presence</th><th scope="col">Talk time</th>
+      <th scope="col">Turns</th><th scope="col">Share</th><th scope="col">First spoke</th>
+      <th scope="col">Last spoke</th>
+    </tr></thead>
+    <tbody>
+    {% for row in roster %}
+      <tr>
+        <td><a href="{% url 'dashboard:person' meeting.object_id row.participant %}">{{ row.name }}</a>
+          {% if row.is_bot %}<span class="hint">(bot)</span>{% endif %}
+          {% if row.never_spoke %}<span class="flag">never spoke</span>{% endif %}</td>
+        <td>{{ row.presence_ms|duration }}
+          <span class="hint">{{ row.presence_intervals|length }} interval(s)</span></td>
+        <td>{{ row.talk_ms|duration }}</td>
+        <td>{{ row.turns }}</td>
+        <td>{{ row.talk_share }}</td>
+        <td>{% if row.first_spoke_ms != None %}{{ row.first_spoke_ms|clock }}{% else %}-{% endif %}</td>
+        <td>{% if row.last_spoke_ms != None %}{{ row.last_spoke_ms|clock }}{% else %}-{% endif %}</td>
+      </tr>
+    {% empty %}
+      <tr><td colspan="7">Nobody was recorded for this occurrence.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <h3>Audio retention</h3>
+  <form method="post" action="{% url 'dashboard:evidence-hold' meeting.object_id %}" class="inline">
+    {% csrf_token %}
+    <p>Evidence hold is <strong>{% if meeting.evidence_hold %}on{% else %}off{% endif %}</strong>:
+      {% if meeting.evidence_hold %}this occurrence's audio is kept until the hold is removed.
+      {% else %}this occurrence's audio may be deleted by the retention job.{% endif %}</p>
+    <input type="hidden" name="evidence_hold" value="{% if meeting.evidence_hold %}0{% else %}1{% endif %}">
+    <button type="submit">Turn the hold {% if meeting.evidence_hold %}off{% else %}on{% endif %}</button>
+  </form>
+  <p><a href="/api/meetings/{{ meeting.object_id }}/evidence/">Download the evidence JSON</a></p>
+{% elif tab == 'processing' %}
+  <h2>Processing</h2>
+  {% if version %}
+  <ul>
+    <li>Version {{ version.version }} — {{ version.status }}{% if version.reason %} ({{ version.reason }}){% endif %}</li>
+    <li>Audio sent: {{ version.audio_seconds_sent }} s · cost estimate {{ version.cost_estimate }}</li>
+    <li>Attribution shares: {{ version.stats.attribution_share|default:"-" }}</li>
+    <li>Source shares: {{ version.stats.source_share|default:"-" }}</li>
+    <li>Failed ranges: {{ version.failed_ranges|length }}</li>
+  </ul>
+  {% endif %}
+  <table>
+    <caption>Jobs for this occurrence</caption>
+    <thead><tr><th scope="col">Kind</th><th scope="col">Status</th><th scope="col">Attempts</th>
+      <th scope="col">Progress</th><th scope="col">Last error</th></tr></thead>
+    <tbody>
+    {% for job in jobs %}
+      <tr><td>{{ job.kind }}</td><td>{{ job.status }}</td>
+        <td>{{ job.attempts }}/{{ job.max_attempts }}</td>
+        <td>{{ job.progress.phase|default:"-" }}</td>
+        <td>{{ job.last_error|default:"-" }}</td></tr>
+    {% empty %}
+      <tr><td colspan="5">No jobs yet.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <form method="post" action="{% url 'dashboard:reprocess' meeting.object_id %}" class="inline">
+    {% csrf_token %}
+    <label for="reuse"><input type="checkbox" id="reuse" name="reuse_unit_results" value="1"> Reuse clip results</label>
+    <button type="submit">Reprocess</button>
+  </form>
+{% else %}
+  <h2>Transcript</h2>
+  <form method="get" class="inline">
+    <label for="lang">Language</label>
+    <select id="lang" name="lang">
+      <option value="" {% if not language %}selected{% endif %}>As spoken</option>
+      {% for code in translations %}
+        <option value="{{ code }}" {% if language == code %}selected{% endif %}>{{ code }}</option>
+      {% endfor %}
+    </select>
+    {% if versions %}
+    <label for="version">Version</label>
+    <select id="version" name="version">
+      {% for item in versions %}
+        <option value="{{ item.version }}" {% if version and version.version == item.version %}selected{% endif %}>v{{ item.version }} ({{ item.status }})</option>
+      {% endfor %}
+    </select>
+    {% endif %}
+    <button type="submit">Show</button>
+  </form>
+  <form method="post" action="{% url 'dashboard:translate' meeting.object_id %}" class="inline">
+    {% csrf_token %}
+    <label for="translate-to">Translate to</label>
+    <select id="translate-to" name="language">
+      {% for code in allowed_languages %}<option value="{{ code }}">{{ code }}</option>{% endfor %}
+    </select>
+    <button type="submit">Translate</button>
+  </form>
+  <p>
+    Download:
+    <a href="/api/meetings/{{ meeting.object_id }}/export/?format=txt{% if language %}&lang={{ language }}{% endif %}">TXT</a>
+    <a href="/api/meetings/{{ meeting.object_id }}/export/?format=md{% if language %}&lang={{ language }}{% endif %}">MD</a>
+    <a href="/api/meetings/{{ meeting.object_id }}/export/?format=srt{% if language %}&lang={{ language }}{% endif %}">SRT</a>
+    <a href="/api/meetings/{{ meeting.object_id }}/export/?format=json{% if language %}&lang={{ language }}{% endif %}">JSON</a>
+  </p>
+  <div id="transcript-panel"
+       data-transcript-url="{% url 'dashboard:partial-transcript' meeting.object_id %}{% if language %}?lang={{ language }}{% endif %}">
+    {% include "dashboard/partials/transcript.html" %}
+  </div>
+{% endif %}
+{% endblock %}

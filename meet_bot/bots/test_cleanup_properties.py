@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from unittest import mock
 
 from django.db.models.signals import post_save
 from django.test import TestCase, override_settings
@@ -37,11 +38,14 @@ from django.test import TestCase, override_settings
 from bots.bot_controller.bot_controller import BotController, elect_and_create_bot
 from bots.models import Bot
 from bots.test_cleanup_paths import FakePopen, PulseLedgerMixin
-from bots.test_livekit_wiring import TERMINAL_VOICE_STATES, VOICE_SETTINGS, ScriptedAdapter
+from bots.test_livekit_wiring import (CTRL, TERMINAL_VOICE_STATES, VOICE_SETTINGS,
+                                     ScriptedAdapter)
+from bots.test_recordings import FakeRecorder, TempRecordingsDirMixin
 
 CAPTIONS = ["Hello", "Hello everyone"]
-CONTROLLER_STEPS = ("_stop_livekit_bridge", "_remove_capture_sink", "_stop_audio_server",
-                    "_stop_screen_stream", "_save_final_captions", "_close_voice_status")
+CONTROLLER_STEPS = ("_stop_livekit_bridge", "_stop_recording", "_remove_record_mix",
+                    "_remove_capture_sink", "_stop_audio_server", "_stop_screen_stream",
+                    "_save_final_captions", "_close_voice_status")
 RAISING_STEPS = (None, *CONTROLLER_STEPS, "adapter.leave")
 
 
@@ -154,20 +158,26 @@ class CleanupPathProperties(PulseLedgerMixin, TestCase):
     # ---- assertions -------------------------------------------------------------------
     def owned_modules(self, raising_step: str | None, bot_object_id: str) -> str | None:
         """Ledger fragment for modules only `raising_step` unloads (None: owns nothing)."""
-        return {"_remove_capture_sink": f"meet_out_{bot_object_id}",
+        return {"_remove_record_mix": f"rec_mix_{bot_object_id}",
+                "_remove_capture_sink": f"meet_out_{bot_object_id}",
                 "_stop_audio_server": f"vmic_{bot_object_id}"}.get(raising_step)
 
     def assert_modules(self, bot, raising_step, mode):
         left = self.pactl.modules_for(bot.object_id)
         owned = self.owned_modules(raising_step, bot.object_id)
-        if mode == "after" or owned is None:
+        loaded = owned is not None and any(
+            e.startswith("load:") and f"sink_name={owned}" in e for e in self.events)
+        if mode == "after" or not loaded:
             self.assertEqual(left, {}, self.events)
             return
         # Raised before unloading: exactly its own modules remain, everything else is gone.
+        # (The mix is removed before the capture sink and vmic, so its loopbacks, which
+        # also name meet_out_/vmic_ monitors, are already gone when those steps raise.)
         self.assertTrue(left, self.events)
         self.assertTrue(all(owned in args for args in left.values()), left)
-        expected = 1 if owned.startswith("meet_out_") else 2      # vmic: null sink + remap
-        self.assertEqual(len(left), expected, left)
+        expected = {"meet_out_": 1, "vmic_": 2, "rec_mix_": 3}   # vmic: sink + remap;
+        prefix = next(p for p in expected if owned.startswith(p))   # mix: sink + 2 loopbacks
+        self.assertEqual(len(left), expected[prefix], left)
 
     def assert_final_state(self, bot, path, raising_step, mode):
         self.assertEqual(bot.state, path.final_state)
@@ -180,6 +190,9 @@ class CleanupPathProperties(PulseLedgerMixin, TestCase):
             self.assertEqual(count_at_final, path.utterances)
 
     def test_every_exit_path_leaves_no_pulse_modules(self):
+        self.run_grid()
+
+    def run_grid(self):
         for path in EXIT_PATHS:
             for raising_step in RAISING_STEPS:
                 for mode in (("before", "after") if raising_step else ("none",)):
@@ -194,3 +207,41 @@ class CleanupPathProperties(PulseLedgerMixin, TestCase):
                         if not (raising_step == "_close_voice_status" and mode == "before"):
                             self.assertIn(self.writer.last_state, TERMINAL_VOICE_STATES,
                                           self.writer.published)
+
+
+@override_settings(**{**VOICE_SETTINGS, "RECORDING_ENABLED": True,
+                      "RECORDING_SAMPLE_RATE": 16000})
+class RecordingCleanupPathProperties(TempRecordingsDirMixin, CleanupPathProperties):
+    """The same grid with recording on: the speaking transcriber records rec_mix_<id>
+    (sink + 2 loopbacks) and cleanup stops the recorder, then the mix, then meet_out_<id>
+    (Req 4.8, design §2.6). Zero modules are left on every exit path."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_recordings_dir()
+        self.recorders: list[FakeRecorder] = []
+
+        def make_recorder(monitor, path, sample_rate=16000):
+            recorder = FakeRecorder(self.events, monitor, path, sample_rate)
+            self.recorders.append(recorder)
+            return recorder
+
+        patcher = mock.patch(CTRL + "MeetingRecorder", side_effect=make_recorder)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_every_exit_path_leaves_no_pulse_modules(self):
+        self.run_grid()
+        # The grid really exercised the mix (not only the paths that never record).
+        self.assertTrue(any(r.monitor.startswith("rec_mix_") for r in self.recorders))
+
+    def test_recorder_stops_before_the_mix_and_the_mix_before_the_capture_sink(self):
+        path = EXIT_PATHS[0]
+        bot, _ = self.run_case(path, None, "none")
+        mix = [i for i, e in enumerate(self.events)
+               if e.startswith("unload:") and f"rec_mix_{bot.object_id}" in e]
+        capture = next(i for i, e in enumerate(self.events) if e.startswith("unload:")
+                       and f"sink_name=meet_out_{bot.object_id}" in e)
+        self.assertEqual(len(mix), 3)
+        self.assertLess(self.events.index("recorder_stop"), min(mix))
+        self.assertLess(max(mix), capture)

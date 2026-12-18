@@ -1,0 +1,55 @@
+{% extends "dashboard/base.html" %}
+{% load display %}
+{% block title %}Meetings — Meet Bot{% endblock %}
+{% block content %}
+<h1>Meetings</h1>
+
+<nav class="tabs" aria-label="Range">
+  {% for key, label in ranges.items %}
+    <a href="?range={{ key }}" {% if window.key == key %}aria-current="page"{% endif %}>{{ label }}</a>
+  {% endfor %}
+</nav>
+
+<div data-poll="{% url 'dashboard:partial-counts' %}?range={{ window.key }}" data-interval="10000">
+  {% include "dashboard/partials/counts.html" %}
+</div>
+
+<h2>Running now</h2>
+<div data-poll="{% url 'dashboard:partial-running' %}" data-interval="10000">
+  {% include "dashboard/partials/running.html" %}
+</div>
+
+<h2>Occurrences ({{ window.label }})</h2>
+<table>
+  <caption>Occurrences in {{ window.label|lower }}, newest first</caption>
+  <thead>
+    <tr>
+      <th scope="col">Meeting</th><th scope="col">Date</th><th scope="col">#</th>
+      <th scope="col">Start</th><th scope="col">Duration</th><th scope="col">Status</th>
+      <th scope="col">Bots</th><th scope="col">Recording</th><th scope="col">Languages</th>
+      <th scope="col">Lines</th><th scope="col">People</th><th scope="col">Speakers</th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for row in rows %}
+    <tr>
+      <td><a href="{% url 'dashboard:meeting' row.meeting.object_id %}">{{ row.title }}</a><br>
+        <a class="hint" href="{% url 'dashboard:series' row.meeting.meeting_key %}">{{ row.meeting.meeting_key }}</a></td>
+      <td>{{ row.meeting.occurrence_date|default:"-" }}</td>
+      <td>{{ row.meeting.occurrence_index }}</td>
+      <td>{{ row.meeting.started_at|local_time }}</td>
+      <td>{{ row.duration_ms|duration }}</td>
+      <td><span class="status status-{{ row.status }}">{{ row.status_label }}</span></td>
+      <td>{% for bot in row.bots %}<span class="hint">{{ bot.name }} ({{ bot.role }}, {{ bot.state }}{% if bot.end_reason %}, {{ bot.end_reason }}{% endif %})</span><br>{% empty %}-{% endfor %}</td>
+      <td>{% if row.recording_states %}{{ row.recording_states|join:", " }}<br><span class="hint">{{ row.recording_ms|duration }}</span>{% else %}-{% endif %}</td>
+      <td>{{ row.languages|join:", "|default:"-" }}</td>
+      <td>{{ row.line_count }}</td>
+      <td>{{ row.participant_count }}</td>
+      <td>{{ row.speaker_count }}</td>
+    </tr>
+  {% empty %}
+    <tr><td colspan="12">No occurrences in this range.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

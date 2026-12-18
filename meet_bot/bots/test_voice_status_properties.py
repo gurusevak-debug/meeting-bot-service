@@ -33,6 +33,7 @@ from bots.livekit_bridge.bridge import MAX_ERROR_CHARS, redact
 from bots.livekit_bridge.config import BridgeConfig
 from bots.models import Bot
 from bots.test_auth_helpers import authenticate
+from bots.test_bot_controller import skip_exit_recheck_pause
 from bots.test_livekit_wiring import (
     CTRL, TERMINAL_VOICE_STATES, VOICE_SETTINGS, FakeBridge, FakeTokenSource, ScriptedAdapter,
 )
@@ -195,6 +196,7 @@ class ExitPathTerminalPropertyTests(TransactionTestCase):
         env = mock.patch.dict(os.environ, {})            # _start_virtual_mic sets PULSE_SOURCE
         env.start()
         self.addCleanup(env.stop)
+        skip_exit_recheck_pause(self)
 
         self.events: list[str] = []
         self.bridges: list[FakeBridge] = []

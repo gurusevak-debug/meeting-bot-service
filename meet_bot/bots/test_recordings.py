@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import queue
 import shutil
+import socket
 import tempfile
 import wave
 from datetime import datetime, timezone as dt_timezone
@@ -233,23 +234,42 @@ class RecordingWiringTests(TempRecordingsDirMixin, ControllerWiringBase):
         self.assertEqual(recording.state, Recording.State.COMPLETED)
         self.assertEqual((recording.duration_ms, recording.size_bytes), (1500, 48044))
         self.assertIsNotNone(recording.ended_at)
+        # Req 25.5, 4.1, 4.8: host, timing version and no bot voice for a non-speaking bot.
+        self.assertEqual(recording.host, socket.gethostname())
+        self.assertEqual(recording.timing_version, 2)
+        self.assertFalse(recording.includes_bot_audio)
+        self.mocks["RecordMix"].assert_not_called()
 
     def test_listener_records_nothing(self):
         elect_and_create_bot(self.URL, "Transcriber")
         listener = self.make_bot(can_speak=False, name="Listener")
         self.assertEqual(listener.role, Bot.Role.LISTENER)
-        self.run_bot(bot=listener, captions=(), in_meeting=[True, True])
+        _, adapter = self.run_bot(bot=listener, captions=(), in_meeting=[True, True])
 
+        # Design §2.1: every media bot gets meet_out_<id> (so a promoted listener can record
+        # without restarting Chrome), but a listener starts no recorder and writes no row.
+        self.mocks["NullSink"].assert_called_once_with(f"meet_out_{listener.object_id}")
+        self.assertEqual(adapter.output_sink_at_start, f"meet_out_{listener.object_id}")
         self.assertEqual(self.recorders, [])
-        self.mocks["NullSink"].assert_not_called()
+        self.assertNotIn("recorder_start", self.events)
         self.assertFalse(Recording.objects.exists())
 
     def test_speaking_transcriber_shares_one_sink_with_the_bridge(self):
         bot, _ = self.run_bot(can_speak=True)
 
         self.mocks["NullSink"].assert_called_once()
-        self.assertEqual(self.bridges[0].capture_monitor, self.recorders[0].monitor)
-        self.assertEqual(Recording.objects.get().bot, bot)
+        # The bridge publishes meet_out_<id>.monitor; the recorder reads the mix of that and
+        # the bot's own voice (Req 4.8, design §2.2).
+        self.assertEqual(self.bridges[0].capture_monitor, f"meet_out_{bot.object_id}.monitor")
+        self.mix.create.assert_called_once_with(f"meet_out_{bot.object_id}.monitor",
+                                                f"vmic_{bot.object_id}.monitor")
+        self.assertEqual(self.recorders[0].monitor, f"rec_mix_{bot.object_id}.monitor")
+        recording = Recording.objects.get()
+        self.assertEqual(recording.bot, bot)
+        self.assertTrue(recording.includes_bot_audio)
+        ev = self.events
+        self.assertLess(ev.index("recorder_stop"), ev.index("mix_remove"))
+        self.assertLess(ev.index("mix_remove"), ev.index("sink_remove"))
 
     def test_recorder_start_failure_still_saves_captions(self):
         self.recorder_start_error = RuntimeError("parec missing")

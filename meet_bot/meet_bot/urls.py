@@ -16,8 +16,12 @@ Including another URLconf
 """
 from django.contrib import admin
 from django.urls import include, path
+from django.views.generic import RedirectView
 
 urlpatterns = [
     path('admin/', admin.site.urls),
     path('api/', include('bots.urls')),
+    # The staff Dashboard (post-meeting-llm-transcript Req 19-22). `/` goes there.
+    path('dashboard/', include('bots.dashboard.urls')),
+    path('', RedirectView.as_view(pattern_name='dashboard:home', permanent=False)),
 ]

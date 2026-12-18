@@ -15,12 +15,17 @@ is a planned addition, see [Roadmap](#roadmap)).
 - [Project structure](#project-structure)
 - [Quick start — local development](#quick-start--local-development)
 - [Quick start — Docker Compose](#quick-start--docker-compose)
+- [Transcript worker](#transcript-worker)
 - [Configuration (environment variables)](#configuration-environment-variables)
+- [Post-meeting transcripts (OpenAI)](#post-meeting-transcripts-openai)
+- [Dashboard (staff only)](#dashboard-staff-only)
+- [Evidence and audio retention](#evidence-and-audio-retention)
 - [Speaking through the Cygnus LiveKit agent](#speaking-through-the-cygnus-livekit-agent)
 - [Cygnus agent limits (out of scope for this repo)](#cygnus-agent-limits-out-of-scope-for-this-repo)
 - [Manual end-to-end checklist](#manual-end-to-end-checklist)
 - [API reference](#api-reference)
 - [How multiple bots share one transcript](#how-multiple-bots-share-one-transcript)
+- [Meeting occurrences](#meeting-occurrences)
 - [Testing](#testing)
 - [Extending this project](#extending-this-project)
 - [Security notes](#security-notes)
@@ -195,7 +200,8 @@ cp .env.example .env   # if you haven't already
 docker compose up --build
 ```
 
-This starts `db` (PostgreSQL), `app` and `proxy` (Traefik) services. The entrypoint script
+This starts `db` (PostgreSQL), `app`, `worker` (post-meeting transcripts, see
+[Transcript worker](#transcript-worker)) and `proxy` (Traefik) services. The entrypoint script
 waits for the database, runs migrations, then starts the server on port 8000 inside the
 container. The app port is not published to the host: requests go through the proxy on
 ports 80/443 (80 redirects to HTTPS).
@@ -207,6 +213,44 @@ curl -sk https://localhost/api/meetings/ | python3 -m json.tool
 
 Live view and talk-in reach the bot through the app's websocket relays
 (`/ws/bots/<object_id>/live/` and `/ws/bots/<object_id>/talk/`), so they work on the same domain.
+
+**Deploy note: migrate with no bots running.** Some migrations rewrite meeting rows (for
+example `0010` fills `meeting_key` and occurrence numbers and ends duplicate ACTIVE rows per
+Meet code). Stop or let every bot finish before you deploy a release with new migrations; a
+bot running during the migration can write rows the migration has already passed.
+
+**Clocks: keep bot hosts NTP-synced.** Bot events, heartbeats and `Recording.started_at` use
+the bot host's clock, and recordings made on different hosts are lined up by `started_at`.
+Run an NTP client (e.g. `chrony` or `systemd-timesyncd`) on every bot host.
+
+## Transcript worker
+
+Post-meeting transcripts are built by a separate long-running process, never by a bot. It
+claims queued jobs from the database, and also runs the sweeper (recording recovery, stale
+jobs, retention). It opens no network port.
+
+Locally:
+```bash
+venv/bin/python meet_bot/manage.py run_transcript_worker
+```
+While `TRANSCRIPT_ENABLED` is true (the default) it needs `TRANSCRIPT_LLM_API_KEY`. Exit codes:
+
+| Code | Meaning |
+|------|---------|
+| `0` | Stopped by SIGTERM/SIGINT. Running jobs go back to `queued` without counting an attempt. |
+| `2` | Invalid settings. Each bad setting is logged by name; queued jobs are left alone. |
+| `3` | Migrations still unapplied after `TRANSCRIPT_WORKER_MIGRATION_TIMEOUT_SECONDS`. |
+
+In Compose the `worker` service uses the app image, the same `.env` and database, and the
+`recordings_data` volume at the same path as the app (`/app/meet_bot/recordings`), so recording
+paths resolve in both. It sets `SKIP_MIGRATIONS=1` and `SKIP_COLLECTSTATIC=1`: only the app
+migrates, and the worker waits for pending migrations itself. `restart: unless-stopped` brings
+it back after exit code 3 (and keeps retrying after code 2 until the settings are fixed; see
+`docker compose logs worker`).
+```bash
+docker compose up -d worker
+docker compose up -d --scale worker=2   # several workers may share one database
+```
 
 ## Configuration (environment variables)
 
@@ -230,6 +274,32 @@ copy it to `.env` and adjust. It is the authoritative list; summary:
 | `RECORDING_ENABLED` | `true` | The transcriber bot records the meeting audio (see [Meeting audio recordings](#meeting-audio-recordings)). |
 | `RECORDINGS_DIR` | `meet_bot/recordings` | Folder for the WAV files. Docker: the `recordings_data` volume. |
 | `RECORDING_SAMPLE_RATE` | `16000` | WAV sample rate in Hz (mono, 16-bit; ~115 MB/hour at 16 kHz). |
+| `TRANSCRIPT_ENABLED` | `true` | Default for a join's `post_process` when the request does not say. |
+| `TRANSCRIPT_LLM_API_KEY` | empty | Secret. OpenAI key for post-meeting transcripts. If empty, joins still work and return a `post_processing` warning. |
+| `TRANSCRIPT_ALLOWED_LANGUAGES` | `en,hi,bn,ta,te,mr,gu,kn,ml,pa,ur,es,fr,de,pt,ar,ja,zh` | 2-letter lowercase ISO 639-1 codes accepted for `translate_to` / `language_hints`. |
+| `TRANSCRIPT_STALE_MEETING_SECONDS` | `300` (30–86400) | An ACTIVE occurrence with no live bot for this long is ended by the next join. |
+| `RECORDING_RECOVERY_GRACE_SECONDS` | `300` (60–86400) | The worker's sweeper closes a still-RECORDING recording from its WAV file once its bot has not heartbeated for this long and the file has not grown for 120 s. |
+| `TRANSCRIPT_START_DELAY_SECONDS` | `30` (0–3600) | Delay between a meeting finishing and its `transcribe_meeting` job. |
+| `MEETING_REJOIN_GRACE_SECONDS` | `300` (0–86400) | An occurrence whose bots all ended abnormally less than this long ago is reopened by the next join. 0 = never reopen. |
+| `DISPLAY_TIME_ZONE` | `UTC` | IANA zone (e.g. `Asia/Kolkata`) for occurrence dates and displayed times. Storage stays UTC. |
+| `LEAVE_WHEN_ALONE_SECONDS` | `120` (0–86400) | An admitted bot leaves (end reason `alone`) after this long with no human in the call. 0 disables it. |
+| `LEAVE_WHEN_ALONE_INITIAL_SECONDS` | `900` (0–86400) | How long a bot waits for the first human before leaving. |
+| `ACTIVITY_TICK_SECONDS` | `0.3` (0.2–1.0) | How often the transcriber reads Meet's speaking-tile markers for live speaker activity. |
+| `MEET_TILE_SIGNAL` | `true` | Whether Meet exposes a per-tile speaking marker. `false` records caption-based activity only. |
+| `TRANSCRIPT_LLM_MODEL` | `gpt-transcribe` | Speech-to-text model for post-meeting transcripts. |
+| `TRANSCRIPT_TEXT_MODEL` | empty | Text model for Hinglish transliteration and translations. Empty = both are skipped. |
+| `TRANSCRIPT_DEFAULT_TRANSLATIONS` | empty | Languages every finished transcript is translated into. |
+| `WEBHOOK_SIGNING_SECRET` | empty | Secret. HMAC key for outbound webhooks; without it a join may not pass a `callback_url`. |
+| `WEBHOOK_ALLOWED_HOSTS` | empty | Webhook hosts allowed to resolve to a private address. |
+| `AUDIO_RETENTION_DAYS` | `30` (0–3650) | Recording audio older than this is deleted; rows stay. 0 = keep for ever. |
+| `AUDIO_EVIDENCE_HOLD_DEFAULT` | `true` | New occurrences keep their audio until an operator removes the hold. |
+| `AUDIO_RETENTION_KEEP_UNPROCESSED` | `true` | Keep audio of occurrences without a completed transcript. |
+| `TURN_CHECK_MAX_PER_HOUR` | `60` | Turn checks (re-transcribing one turn) per occurrence per hour. |
+| `STATIC_MANIFEST` | `false` | Serve hashed static file names (set to true after `collectstatic`; the Docker image does). |
+
+`manage.py check` fails, naming the setting, when a numeric setting is out of the range shown,
+`DISPLAY_TIME_ZONE` is not a valid IANA zone, or `TRANSCRIPT_ALLOWED_LANGUAGES` holds anything
+other than 2-letter lowercase codes. A missing `TRANSCRIPT_LLM_API_KEY` is not a check error.
 
 Rule of thumb: never hardcode secrets/config in code — add a new variable to both `.env.example`
 (documented) and `settings.py` (read via `env(...)`).
@@ -248,7 +318,9 @@ Files are grouped by the Meet code from the URL, then by meeting session:
 RECORDINGS_DIR/abc-defg-hij/<meeting object_id>/<UTC start>_<bot object_id>.wav
 ```
 
-Each file has a `Recording` row (`state`, `duration_ms`, `size_bytes`, `file_path`). Find them
+Each file has a `Recording` row (`state`, `duration_ms`, `size_bytes`, `file_path`,
+`started_at`, `host`). `started_at` comes from the bot host's clock, so bot hosts must be
+NTP-synced (see the [Docker Compose](#quick-start--docker-compose) notes). Find them
 by URL; any variant of the URL (`?authuser=0`, upper case, trailing slash) matches:
 
 ```bash
@@ -262,6 +334,117 @@ Limits: the speaking bot's own (agent) voice is not in the file, because Chrome 
 back its own microphone. The first ~1 s after admission is missed while `parec` connects.
 There is no retention policy yet, so delete old files yourself. Recording people may require
 their consent; set `RECORDING_ENABLED=false` to turn it off.
+
+## Post-meeting transcripts (OpenAI)
+
+When a meeting finishes, the worker turns its recording into a **final transcript**: who
+spoke, when, and in which language. It is independent of Meet's captions, which stay exactly
+as the bot saved them.
+
+```
+Recording (WAV)  ->  levels + VAD  ->  speech regions
+Speaker_Events   ->  raw spans     ->  speaker turns (snapped onto real speech)
+                                    ->  units (one speaker per clip, <= 120 s)
+                                    ->  OpenAI speech-to-text per clip
+                                    ->  (optional) Hinglish transliteration
+                                    ->  transcript lines + a versioned Final_Transcript
+```
+
+Set up:
+
+1. `TRANSCRIPT_LLM_API_KEY=sk-...` (an OpenAI key). Without it joins still work and the join
+   response carries a `post_processing` warning; the worker refuses to start.
+2. `TRANSCRIPT_LLM_MODEL` (default `gpt-transcribe`) and, for Hinglish output or
+   translations, `TRANSCRIPT_TEXT_MODEL` (empty = both steps are skipped).
+3. Run the [transcript worker](#transcript-worker). It picks the job up
+   `TRANSCRIPT_START_DELAY_SECONDS` after the meeting ends.
+
+**Privacy: the meeting audio leaves the host.** Each clip is uploaded to OpenAI. If that is
+not acceptable, set `TRANSCRIPT_ENABLED=false` (or `post_process: false` per join) and only
+Meet's captions are stored.
+
+**Cost.** One clip per speaker turn, so a meeting costs roughly its *spoken* minutes, not its
+wall-clock length. Set `TRANSCRIPT_AUDIO_PRICE_PER_MINUTE` to your rate and every
+`FinalTranscript` stores `audio_seconds_sent` and `cost_estimate`; `TRANSCRIPT_MAX_AUDIO_MINUTES`
+(default 240) and `TRANSCRIPT_MAX_COST_PER_MEETING` cap one meeting, which then ends as
+`partial`.
+
+**Choosing `TRANSCRIPT_TEXT_MODEL`.** It is only used for text work (transliteration,
+translations), so a small, cheap chat model with JSON-schema output is enough. Leave it empty
+to keep Devanagari as transcribed.
+
+Try the offline part on any recording, with no key and no cost:
+
+```bash
+venv/bin/python meet_bot/manage.py transcribe_file meeting.wav --events events.json
+```
+
+Re-run or backfill:
+
+```bash
+venv/bin/python meet_bot/manage.py reprocess_transcript --meeting mtg_... --reuse-unit-results
+venv/bin/python meet_bot/manage.py backfill_transcripts --since 2026-10-01 --dry-run
+```
+
+`--reuse-unit-results` re-uses the clips already transcribed with the same model and prompt
+version, so a re-run after a crash costs almost nothing.
+
+## Dashboard (staff only)
+
+A server-rendered Dashboard lives at `/dashboard/` (and `/` redirects there). It needs a
+**staff** Django account - API tokens are for the JSON API, not for these pages.
+
+```bash
+venv/bin/python meet_bot/manage.py createsuperuser
+venv/bin/python meet_bot/manage.py runserver 127.0.0.1:8000
+# then open http://127.0.0.1:8000/dashboard/
+```
+
+| Page | What it is for |
+|---|---|
+| `/dashboard/` | counts per range (today, 7, 30 days, all), what is running now, and the occurrence table |
+| `/dashboard/series/<meet code>/` | every occurrence of one link (one row per standup), with a date filter |
+| `/dashboard/join/` | send a bot into a meeting without curl |
+| `/dashboard/meetings/<id>/` | Transcript · Captions · People · Processing tabs, audio with click-to-seek, prev/next occurrence |
+| `/dashboard/meetings/<id>/people/<participant>/` | one person's turns: play the audio of a turn, run an audio check |
+
+The meeting page refreshes itself: live captions every 5 s while a bot is in the meeting, then
+the job's phase and progress bar, and when the job finishes the final transcript replaces the
+captions without a reload (announced to screen readers). Seeing an older version while a newer
+one lands shows a "newer version available" notice instead of swapping text under the reader.
+
+CSS and JS are plain files served by WhiteNoise: no CDN, no build step. The pages work at
+360 px, by keyboard, and show status as text rather than colour alone.
+
+## Evidence and audio retention
+
+Every occurrence keeps evidence of who was there and who spoke: `SpeakerEvent` rows from the
+live capture, `ParticipantPresence` intervals, the `SpeakerTurn`s of each transcript version,
+and the recording's SHA-256 fingerprint. None of it is ever edited - a reprocess creates new
+turns for the new version.
+
+- **People tab** - presence, talk time, turns, share, first/last spoke, "never spoke".
+- **Turn audio** - `GET /api/turns/<trn_id>/clip/` streams exactly that turn ±250 ms, after
+  the recording's integrity check; 410 once the audio has been deleted.
+- **Audio check** - `POST /api/turns/<trn_id>/check/` re-transcribes one turn with no prompt
+  and no keywords and stores the word similarity; below 0.6 the line is flagged
+  "differs from audio check". Capped by `TURN_CHECK_MAX_PER_HOUR`.
+- **Evidence download** - `GET /api/meetings/<id>/evidence/` returns the whole bundle as JSON.
+
+Audio does not pile up: the worker's sweeper runs retention once every 24 h, and
+`purge_audio` does the same by hand.
+
+```bash
+venv/bin/python meet_bot/manage.py purge_audio --dry-run
+venv/bin/python meet_bot/manage.py purge_audio
+```
+
+A recording's WAV is deleted once it is older than `AUDIO_RETENTION_DAYS`, unless the
+occurrence is still ACTIVE, has a queued or running job, is on **evidence hold** (the People
+tab toggles it, and every change is audit-logged), or has no completed transcript while
+`AUDIO_RETENTION_KEEP_UNPROCESSED` is true. Only the file goes: fingerprints, events,
+presence, turns, checks, transcripts and captions all stay, and the recording then shows as
+`audio_deleted` with no playback.
 
 ## Speaking through the Cygnus LiveKit agent
 
@@ -476,10 +659,22 @@ All endpoints are under `/api/` (websocket relays under `/ws/`). See
 | `GET /api/recordings/?meeting_url=…` / `?meeting=<object_id>` | DRF token | Recordings for every session of a meeting URL (or one session). Each row has `audio_url`. |
 | `GET /api/recordings/<object_id>/` | DRF token | One recording: `meeting`, `meeting_url`, `meeting_key`, `bot`, `state`, `file_path`, `duration_ms`, `size_bytes`, ... |
 | `GET /api/recordings/<object_id>/audio/` | DRF token | Download the WAV (404 if the file is gone). |
+| `GET /api/occurrences/?meeting_url=…&date=&from=&to=&page=` | DRF token or staff session | Every occurrence of a Meet link, newest first, paginated. |
+| `GET /api/meetings/<object_id>/final-transcript/?version=&lang=` | DRF token or staff session | The current (or chosen) post-meeting transcript version with its lines; 404 carries the status and reason. |
+| `GET /api/meetings/<object_id>/best-transcript/?lang=` | DRF token or staff session | The final transcript if there is one, else Meet's captions, in one line shape with `source` and `final_expected`. |
+| `GET /api/meetings/<object_id>/processing/` | DRF token or staff session | Jobs, progress, versions and unit counts for the occurrence. |
+| `POST /api/meetings/<object_id>/reprocess/` | DRF token or staff session | Queue a transcript job (202), or 409 while one is active or the meeting is still recording. |
+| `POST /api/meetings/<object_id>/translations/` | DRF token or staff session | Queue a translation (202), return an existing one (200), 400 for an unknown language, 503 without `TRANSCRIPT_TEXT_MODEL`. |
+| `GET /api/meetings/<object_id>/export/?format=txt\|md\|srt\|json&lang=&version=` | DRF token or staff session | Download the transcript (captions are labelled "captions (draft)"). |
+| `GET /api/meetings/<object_id>/people/` | DRF token or staff session | Roster with presence, talk time, turns and shares. |
+| `GET /api/meetings/<object_id>/people/<participant id>/turns/` | DRF token or staff session | One person's turns with their lines and audio checks. |
+| `GET /api/meetings/<object_id>/evidence/` | DRF token or staff session | Evidence JSON: roster, presence, speaker events, turns, checks, fingerprints. |
+| `GET /api/turns/<trn_id>/clip/` | DRF token or staff session | The turn's audio (±250 ms); 410 once the audio was deleted. |
+| `POST /api/turns/<trn_id>/check/` | DRF token or staff session | Re-transcribe that turn as evidence (202), existing check (200), 429 past the hourly cap. |
 | `GET /api/bots/` | none | List bots. |
 | `GET /api/bots/<object_id>/` | none | One bot: `object_id`, `meeting`, `name`, `role`, `state`, `created_at`, `updated_at`, `can_speak`, `voice`. |
 | `GET /api/bots/<object_id>/transcript/` | none | Resolves to that bot's meeting's transcript (same data as above). |
-| `POST /api/bots/join/` | DRF token | Start a bot: `{"meeting_url", "name"?, "max_seconds"?, "can_speak"?}`. Returns 201 immediately with the bot plus `status_url`, `transcript_url`, `recordings_url`, `live_url`, `talk_url`, `live_ws_url`, `talk_ws_url` and `session_url`. 400 on invalid fields or `system_prompt`, 409/503 as described [above](#rejected-requests). |
+| `POST /api/bots/join/` | DRF token | Start a bot: `{"meeting_url", "name"?, "max_seconds"?, "can_speak"?, "title"?, "post_process"?, "translate_to"?, "language_hints"?, "callback_url"?}`. Returns 201 immediately with the bot plus `status_url`, `transcript_url`, `recordings_url`, `live_url`, `talk_url`, `live_ws_url`, `talk_ws_url`, `session_url`, and the occurrence fields (`meeting`, `title`, `occurrence_date`, `occurrence_index`, `occurrence_outcome`, `warnings`, transcript and dashboard URLs; see [Meeting occurrences](#meeting-occurrences)). 400 on invalid fields or `system_prompt`, 409/503 as described [above](#rejected-requests). |
 | `GET /api/bots/<object_id>/live/?token=…` | signed link | The live screen-view details, once the bot is running (404 otherwise). |
 | `GET /api/bots/<object_id>/talk/?token=…` | signed link | A page that captures your microphone and streams it into the meeting through that bot. |
 | `GET /api/bots/<object_id>/session/?token=…` | signed link | A page with the live view and talk-in together. |
@@ -496,8 +691,9 @@ numeric primary key.
 ## How multiple bots share one transcript
 
 The **Meeting** owns the transcript, not the bot. `Participant` and `Utterance` rows point at
-`Meeting`, so every bot joining the same meeting URL sees and contributes to the same
-transcript. On launch, a bot is elected:
+`Meeting`, so every bot joining the same occurrence (see
+[Meeting occurrences](#meeting-occurrences)) sees and contributes to the same transcript. On
+launch, a bot is elected:
 - If no *live* transcriber exists for that meeting, the new bot becomes the **transcriber**
   (it turns on captions and records).
 - Otherwise it becomes a **listener** (it just joins — still usable for live-view/talk-in).
@@ -509,6 +705,36 @@ rule decides whether a meeting already has a speaking bot (at most one per meeti
 When a speaking bot is admitted, every participant under the bot's display name is marked
 `is_bot=True`, so the agent's voice, captioned by Meet under the bot's name, is flagged as a
 bot in the transcript.
+
+## Meeting occurrences
+
+A `Meeting` row is **one occurrence** (one sitting) of a Meet link, not the link itself. A
+recurring link, like a daily standup, gets one occurrence per sitting:
+
+- **Meeting key.** Joins are grouped by the Meet code (`abc-defg-hij`), so URL variants
+  (`?authuser=0`, upper case, trailing slash, `http`) share one key. At most one occurrence per
+  key is ACTIVE at a time.
+- **Numbering.** Each occurrence gets `occurrence_date` (the creation day in
+  `DISPLAY_TIME_ZONE`) and `occurrence_index` (1..N per key and date). Changing
+  `DISPLAY_TIME_ZONE` later does not renumber stored occurrences.
+- **Join picks the occurrence** (all API and `launch_bot` joins go through one join service,
+  under a per-key lock), and the join response says which outcome happened in
+  `occurrence_outcome`:
+  - `joined`: the key has an ACTIVE occurrence with recent activity, so the bot joins it.
+  - Stale end: an ACTIVE occurrence with no live bot for `TRANSCRIPT_STALE_MEETING_SECONDS`
+    (default 300 s) is ended first; its dead bots get end reason `lost_heartbeat`.
+  - `reopened`: the latest occurrence ended less than `MEETING_REJOIN_GRACE_SECONDS` ago (default
+    300 s) and every bot in it ended abnormally (`error`, `connection_lost`, `lost_heartbeat`),
+    e.g. after a network drop. It is reopened (same date and index) and an audit-log row is kept.
+  - `created`: otherwise a new occurrence is created with the next index. An empty title is
+    copied from the previous occurrence of the key.
+- **End reasons.** Every bot records why it left: `never_admitted`, `meeting_ended`,
+  `connection_lost`, `alone`, `max_duration`, `stopped`, `error` or `lost_heartbeat`. A bot
+  leaves by itself (`alone`) after `LEAVE_WHEN_ALONE_SECONDS` with no human in the call, or
+  `LEAVE_WHEN_ALONE_INITIAL_SECONDS` before the first human shows up.
+- **Join options.** `title`, `post_process`, `translate_to`, `language_hints` and `callback_url`
+  are stored on the occurrence. Later joins merge into it: `post_process` is OR-ed, lists are
+  unions capped at 5 entries (400 past the cap), and a title only fills an empty one.
 
 ## Testing
 
@@ -544,9 +770,13 @@ real audio devices, network access or a real meeting. The real-meeting check is 
 
 Before exposing this beyond your own machine:
 - `POST /api/bots/join/` requires a DRF token (`Authorization: Token <token>`).
-- The read endpoints (meetings, bots, transcripts) are **unauthenticated** by design in this
-  version. Anyone who can reach the API can read every transcript. Restrict network access or
-  add auth before exposing them.
+- The read endpoints (meetings, bots, caption transcripts) are **unauthenticated** by design
+  in this version. Anyone who can reach the API can read every caption transcript. Restrict
+  network access or add auth before exposing them.
+- The post-meeting endpoints (`/api/occurrences/`, `final-transcript`, `best-transcript`,
+  `processing`, `reprocess`, `translations`, `export`) need a DRF token or a **staff** Django
+  session; session writes also need a CSRF token. Occurrence titles and final transcripts are
+  only available there, never from the open endpoints.
 - `/live/`, `/talk/`, `/session/` and the `/ws/` relays need a signed link token issued by
   `join`. It is tied to one bot and expires after 1 hour. Anyone holding the link can watch and
   talk through that bot until it expires.

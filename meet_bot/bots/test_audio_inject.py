@@ -9,13 +9,21 @@ from bots.live.audio_inject import AudioInjector
 from bots.models import Bot, Meeting
 
 
+# create_mic() now checks that a PulseAudio daemon is running first (the 2026-10-29
+# regression: a dead daemon silently cost every bot its mic). That check runs real
+# subprocesses, and these tests patch `subprocess.run` module-wide, so the three create_mic
+# tests stub it; its own behaviour is covered by bots/test_audio_health.py.
+ENSURE_SERVER = mock.patch("bots.live.audio_inject.ensure_server", return_value=True)
+
+
 class AudioInjectorTests(SimpleTestCase):
     @mock.patch("bots.live.audio_inject.shutil.which", return_value="/usr/bin/pactl")
     @mock.patch("bots.live.audio_inject.subprocess.run")
     def test_create_mic_loads_null_sink(self, mock_run, _which):
         mock_run.return_value = mock.Mock(stdout="42\n")
         inj = AudioInjector("vmic_x", 7000)
-        inj.create_mic()
+        with ENSURE_SERVER:
+            inj.create_mic()
         first_cmd = mock_run.call_args_list[0].args[0]
         self.assertIn("load-module", first_cmd)
         self.assertIn("module-null-sink", first_cmd)
@@ -29,7 +37,8 @@ class AudioInjectorTests(SimpleTestCase):
         # (non-monitor) source via module-remap-source -- this is the fix for TASK-002.
         mock_run.return_value = mock.Mock(stdout="42\n")
         inj = AudioInjector("vmic_x", 7000)
-        inj.create_mic()
+        with ENSURE_SERVER:
+            inj.create_mic()
         second_cmd = mock_run.call_args_list[1].args[0]
         self.assertIn("load-module", second_cmd)
         self.assertIn("module-remap-source", second_cmd)
@@ -43,7 +52,8 @@ class AudioInjectorTests(SimpleTestCase):
     def test_stop_unloads_remap_module_and_null_sink_module(self, mock_run, _which):
         mock_run.return_value = mock.Mock(stdout="42\n")
         inj = AudioInjector("vmic_x", 7000)
-        inj.create_mic()
+        with ENSURE_SERVER:
+            inj.create_mic()
         mock_run.reset_mock()
         inj.stop()
         unloaded = [call.args[0] for call in mock_run.call_args_list]

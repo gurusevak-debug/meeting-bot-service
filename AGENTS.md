@@ -56,6 +56,8 @@ meet-bot/
         transcript_store.py    # save captions -> Participant/Utterance
         voice_status.py        # Voice_Status writer -> Bot.settings["voice"] (off the bridge thread)
       recordings.py      # meeting audio paths: meet code key, RECORDINGS_DIR layout, path guard
+      checks.py          # manage.py check: setting ranges, DISPLAY_TIME_ZONE, languages
+      services/          # occurrences.py (key lock, stale/reopen, numbering), join.py (join_meeting)
       google_meet/       # all Selenium/Chrome/DOM code
         google_meet_adapter.py
       live/              # live view + talk
@@ -73,22 +75,82 @@ meet-bot/
 ```
 
 ## Key concepts
+- **A Meeting is one occurrence.** A `Meeting` row is one sitting of a Meet link, not the link.
+  Rows are grouped by `meeting_key` (the Meet code, so URL variants match) and numbered by
+  `occurrence_date` (in `DISPLAY_TIME_ZONE`, fixed at creation) and `occurrence_index` (1..N per
+  key and date). At most one occurrence per key is ACTIVE (DB constraint). Every join (API,
+  `launch_bot`) goes through `bots/services/join.py::join_meeting` under a per-key lock, which
+  joins the ACTIVE occurrence, or first ends it if stale (no live bot for
+  `TRANSCRIPT_STALE_MEETING_SECONDS`; dead bots get `lost_heartbeat`), reopens the latest one if
+  it ended within `MEETING_REJOIN_GRACE_SECONDS` and all its bots ended abnormally (`error`,
+  `connection_lost`, `lost_heartbeat`; audit-logged), or creates the next one. Rules live in
+  `bots/services/occurrences.py`; tests: `test_occurrences*.py`, `test_migration_0010.py`.
 - **The Meeting owns the transcript.** `Participant` and `Utterance` hang off `Meeting`, so all
-  bots in a meeting share one transcript.
-- **One transcriber per meeting.** The first *live* bot for a meeting URL becomes the
-  `TRANSCRIBER` (enables captions, records); the rest are `LISTENER`s. Liveness = a recent
-  heartbeat, so a killed bot doesn't block a new transcriber.
+  bots in one occurrence share one transcript.
+- **One transcriber per occurrence.** Inside `join_meeting`, the first *live* bot of the
+  occurrence becomes the `TRANSCRIBER` (enables captions, records); the rest are `LISTENER`s.
+  Liveness = a recent heartbeat, so a killed bot doesn't block a new transcriber.
+  (`elect_and_create_bot` is a thin wrapper kept for old callers.) Both roles run one
+  `_meeting_loop`: a listener that sees no live transcriber for `TRANSCRIBER_TAKEOVER_SECONDS`
+  calls `claim_transcriber` (under the key lock; one winner) and promotes itself; a stalled
+  transcriber that finds itself LISTENER in the DB demotes itself (flush, stop recording).
+  Tests: `test_takeover.py`.
+- **Bots record why they left.** `Bot.end_reason`: `never_admitted`, `meeting_ended`,
+  `connection_lost`, `alone`, `max_duration`, `stopped`, `error`, `lost_heartbeat`, written in
+  `_finish` after the caption flush. Exit needs two failed `is_in_meeting()` reads 1 s apart;
+  exit pages are classified by `exit_kind()` (Chrome runs with `--lang=en-US`). A bot leaves
+  with `alone` when no human is in the call (`bot_controller/alone.py`,
+  `LEAVE_WHEN_ALONE_*`). New settings get a range check in `bots/checks.py`.
 - **One OS process per bot.** Each bot has its own Xvfb screen, Chrome, PulseAudio virtual mic,
   and `DISPLAY`. Never run two bots in one process. On Wayland hosts, Chrome/x11vnc are forced
   onto Xvfb (Wayland env scrubbed).
 - **Meeting audio recording (P22).** Only the transcriber records, so a meeting gets one
-  recording per transcriber session. Chrome plays into `meet_out_<id>` (also for non-speaking
-  transcribers), `MeetingRecorder` writes `RECORDINGS_DIR/<meet-code>/<meeting>/<start>_<bot>.wav`
+  recording per transcriber session. Chrome plays into `meet_out_<id>` for every bot when
+  `RECORDING_ENABLED` (listeners too, so a promoted listener can record), `MeetingRecorder` writes `RECORDINGS_DIR/<meet-code>/<meeting>/<start>_<bot>.wav`
   once admitted, and a `Recording` row tracks it. The recorder stops before the capture sink
   is removed. Recording errors never break caption saving. The API is token-only:
   `/api/recordings/?meeting_url=…`. Tests: `test_recordings.py`.
+- **Live activity capture (P23.4).** The current transcriber also records *evidence* of who
+  spoke and who was there: `bot_controller/activity_tracker.py` (pure: caption blocks, tile
+  debounce, presence diffing) plus `bot_controller/activity_recorder.py` (bounded queue +
+  writer thread -> `SpeakerEvent` / `ParticipantPresence`, `Meeting.flags` for
+  `duplicate_names` and `<signal>_unavailable`). The caption rows the loop already reads feed
+  both the transcript and the capture; tiles come from `adapter.read_activity()` every
+  `ACTIVITY_TICK_SECONDS` (`MEET_TILE_SIGNAL=false` switches that off); the people list is
+  read once per cadence and serves both attendance and leave-when-alone. Invariant: capture
+  failures never touch the transcript, the recording or cleanup - tests
+  `test_activity_tracker.py`, `test_activity_recorder.py`, `test_activity_wiring.py` and the
+  property test `test_capture_isolation_properties.py` (Property 17).
 - **Non-blocking joins.** The API creates the bot row then spawns `run_bot` as a detached
   process; the request returns immediately with status/transcript/live/talk URLs.
+
+- **Post-meeting transcripts (P23.5-P23.7).** The worker (never a bot) turns a Recording into
+  a versioned `FinalTranscript`: `transcription/audio.py` (WAV by data size, 10 ms level
+  frames, clips) -> `vad.py` (energy VAD -> Speech_Regions) -> `turns.py` (Raw_Spans from
+  `SpeakerEvent`s, else legacy `Utterance`s; `MeetingClock` + ownership so overlapping
+  Recordings are never transcribed twice; boundaries snapped onto real speech) -> `units.py`
+  (one clip per turn, padded, split under the upload limit) -> `transcribe.py` + `client.py`
+  + `providers/` (OpenAI, or the scripted fake; retries, concurrency, cost) ->
+  `validate.py` (JSON, NFC, language, suspect rules) -> `transliterate.py` (Devanagari ->
+  Hinglish) -> `assemble.py` (lines, merges, stats) -> `pipeline.py` (one transaction per
+  version). `translate.py`, `webhooks.py` and `exports.py` hang off a finished version.
+  Commands: `transcribe_file` (offline, no key), `reprocess_transcript`,
+  `backfill_transcripts`, `purge_audio`. Tests: `test_audio_vad.py`, `test_turns.py`,
+  `test_units.py`, `test_llm_client.py`, `test_validate.py`, `test_assemble.py`,
+  `test_pipeline.py`, `test_translate.py`, `test_webhooks.py`, `test_exports.py`, plus the
+  property tests `test_turn_properties.py` and the ones in `test_validate.py`/`test_assemble.py`.
+- **Transcript API and Dashboard (P23.7, P23.8).** `transcript_views.py` and `evidence.py`
+  add the token-or-staff-session endpoints (`/api/occurrences/`, `final-transcript`,
+  `best-transcript`, `processing`, `reprocess`, `translations`, `export`, `people`,
+  `evidence`, turn `clip` and `check`); `bots/dashboard/` renders the staff pages from the
+  same services. `bots/ranges.py` answers byte ranges so `<audio>` can seek.
+  Tests: `test_transcript_api.py`, `test_dashboard.py`, `test_evidence.py`.
+- **Evidence and retention (P23.9).** `SpeakerEvent`, `ParticipantPresence`, `SpeakerTurn`,
+  `TranscriptLine`, `TurnCheck` are append-only; `transcription/retention.py` (sweeper every
+  24 h, or `purge_audio`) deletes only the WAV files and marks `Recording.audio_deleted_at`,
+  keeping every row. `evidence_hold` (default `AUDIO_EVIDENCE_HOLD_DEFAULT`) blocks deletion
+  and every toggle is written to `MeetingAuditLog`. Tests: `test_retention.py`,
+  `test_evidence.py`.
 
 ## Voice (LiveKit only)
 - There is one voice path. A `can_speak` bot bridges the meeting to the Cygnus LiveKit agent via

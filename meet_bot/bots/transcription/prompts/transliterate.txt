@@ -1,0 +1,1 @@
+Write the same words in Roman (Latin) script as commonly typed in Hinglish. Do not translate or change words. Keep every line id. Return JSON of the form {"lines": [{"id": <id>, "text": "<roman text>"}]}.

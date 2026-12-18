@@ -1,0 +1,26 @@
+{% load display %}
+{% if version %}
+<table>
+  <caption>Final transcript v{{ version.version }} ({{ version.status }}){% if language %}, {{ language }}{% endif %}</caption>
+  <thead><tr><th scope="col">Time</th><th scope="col">Speaker</th><th scope="col">Text</th>
+    <th scope="col">Flags</th></tr></thead>
+  <tbody>
+  {% for row in lines %}
+    <tr>
+      <td>{% if recordings %}<button type="button" data-seek-ms="{{ row.line.start_ms }}"
+            data-seek-rec="{{ recordings.0.object_id }}">{{ row.line.start_ms|clock }}</button>
+          {% else %}{{ row.line.start_ms|clock }}{% endif %}</td>
+      <td>{{ row.line.speaker_name }}{% if row.line.is_bot %} <span class="hint">(bot)</span>{% endif %}</td>
+      <td>{{ row.text }}</td>
+      <td>{% if row.line.suspect %}<span class="flag">suspect</span>{% endif %}
+          {% if row.line.overlapping %}<span class="flag">overlapping</span>{% endif %}
+          {% if row.line.attribution == "unknown" %}<span class="flag">unknown speaker</span>{% endif %}</td>
+    </tr>
+  {% empty %}
+    <tr><td colspan="4">This version has no lines.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p>No final transcript yet. The captions tab shows what the bot saved live.</p>
+{% endif %}

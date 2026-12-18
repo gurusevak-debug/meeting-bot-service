@@ -1,0 +1,1 @@
+Part of a recorded meeting${title_part}. Speaker: ${speaker}. Transcribe exactly as spoken, in the language spoken; do not translate.${previous_part}

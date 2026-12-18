@@ -1,0 +1,20 @@
+{% load display %}
+{% if running %}
+<table>
+  <caption>Occurrences with a live bot</caption>
+  <thead><tr><th scope="col">Meeting</th><th scope="col">Started</th>
+    <th scope="col">Bots</th><th scope="col">Open</th></tr></thead>
+  <tbody>
+  {% for row in running %}
+    <tr>
+      <td>{{ row.title }}</td>
+      <td>{{ row.meeting.started_at|local_time }}</td>
+      <td>{% for bot in row.bots %}{{ bot.name }} ({{ bot.role }}){% if not forloop.last %}, {% endif %}{% endfor %}</td>
+      <td><a href="{% url 'dashboard:meeting' row.meeting.object_id %}">Open</a></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p>No bot is in a meeting right now.</p>
+{% endif %}

@@ -18,7 +18,13 @@ services:
 
   app:
     build: .
+    image: meet-bot:local   # shared with the worker service below
     restart: unless-stopped
+    # A real init as PID 1 so exited children are reaped. Without it a dead PulseAudio
+    # stays a zombie, its pid file keeps pointing at that pid, and every restart attempt
+    # fails with "Daemon startup failed" - which silently broke mic, recording and the
+    # bot's admission to the meeting (2026-10-29).
+    init: true
     depends_on:
       db:
         condition: service_healthy   # wait for Postgres to be ready, not just "started"
@@ -38,6 +44,33 @@ services:
       - "traefik.http.routers.app.entrypoints=websecure"
       - "traefik.http.routers.app.tls=true"
       - "traefik.http.services.app.loadbalancer.server.port=8000"
+
+  worker:
+    init: true              # same reason as the app: reap exited children
+    # Post-meeting transcript worker: claims queued jobs from the database. Same image as
+    # the app. It does not migrate (only the app does, so they never race); it waits for
+    # pending migrations itself and exits with code 3 after
+    # TRANSCRIPT_WORKER_MIGRATION_TIMEOUT_SECONDS, so `restart` brings it back.
+    # Several workers may share one database (`docker compose up --scale worker=N`).
+    build: .
+    image: meet-bot:local
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      app:
+        condition: service_started   # the app runs the migrations
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgres://meetbot:meetbot@db:5432/meetbot
+      SKIP_MIGRATIONS: "1"
+      SKIP_COLLECTSTATIC: "1"
+    volumes:
+      # Same path as the app, so Recording.file_path resolves in both containers.
+      - recordings_data:/app/meet_bot/recordings
+    command: ["python3", "/app/meet_bot/manage.py", "run_transcript_worker"]
+    # No ports: the worker serves nothing.
 
   proxy:
     # Pinned to 3.6+: Traefik <3.6 hardcodes an old Docker API version and cannot talk to

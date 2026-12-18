@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 import subprocess
+import time
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +22,116 @@ logger = logging.getLogger(__name__)
 def require_tool(tool: str) -> None:
     if shutil.which(tool) is None:
         raise RuntimeError(f"'{tool}' is not installed (need PulseAudio tools: pulseaudio-utils).")
+
+
+# How long to wait for a daemon we just started to accept connections.
+SERVER_START_TIMEOUT_SECONDS = 8.0
+SERVER_POLL_SECONDS = 0.25
+# `--exit-idle-time=-1` so it never idles out, `--disallow-exit` so a client cannot end it.
+# Both matter in a container: the daemon outlives every bot, and the bots come and go.
+DAEMON_ARGS = ("--daemonize=yes", "--exit-idle-time=-1", "--disallow-exit=yes")
+
+
+def server_ready() -> bool:
+    """True when a PulseAudio daemon answers (`pactl info`)."""
+    if shutil.which("pactl") is None:
+        return False
+    try:
+        return subprocess.run(["pactl", "info"], capture_output=True,
+                              text=True).returncode == 0
+    except OSError:
+        return False
+
+
+def runtime_dir() -> Path:
+    """Where PulseAudio keeps its socket and pid file for this user."""
+    base = os.environ.get("PULSE_RUNTIME_PATH")
+    if base:
+        return Path(base)
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        return Path(xdg) / "pulse"
+    return Path(f"/run/user/{os.getuid()}/pulse")
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """A zombie counts as dead: it cannot serve audio, but it still owns its pid."""
+    try:
+        status = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    fields = status.rpartition(")")[2].split()
+    return bool(fields) and fields[0] != "Z"
+
+
+def clear_stale_state() -> list[str]:
+    """Remove a dead daemon's pid file and socket; returns what was removed.
+
+    This is the trap that turned one dead daemon into a permanently broken container: when
+    PulseAudio dies its pid file stays behind, and because the container's PID 1 does not
+    reap children the dead process lingers as a zombie - so the pid still "exists" and
+    every `pulseaudio` start refuses with "Daemon startup failed". Only ever called when no
+    daemon answers `pactl info`.
+    """
+    removed: list[str] = []
+    directory = runtime_dir()
+    pid_file = directory / "pid"
+    try:
+        pid = int(pid_file.read_text().strip())
+    except (OSError, ValueError):
+        pid = None
+    if pid is not None and _pid_is_alive(pid):
+        logger.warning("PulseAudio pid %s is alive but not answering; leaving its state "
+                       "alone", pid)
+        return removed
+    for name in ("pid", "native"):
+        path = directory / name
+        try:
+            if path.exists():
+                path.unlink()
+                removed.append(str(path))
+        except OSError as exc:
+            logger.warning("Stale PulseAudio file %s could not be removed: %s", path, exc)
+    if removed:
+        logger.warning("Removed stale PulseAudio state: %s", ", ".join(removed))
+    return removed
+
+
+def ensure_server(timeout_s: float = SERVER_START_TIMEOUT_SECONDS) -> bool:
+    """Make sure a PulseAudio daemon is running; start one if it is not. Never raises.
+
+    Every sink this module and `live/audio_inject.py` create needs a live daemon. In a
+    container the daemon is started by `docker-entrypoint.sh`, but it can die (a crash, an
+    OOM kill, a stray `pulseaudio --kill`), and then every later bot would silently lose its
+    microphone, its capture sink and its recording - and Chrome's media stack wedges on a
+    dead PulseAudio, so the bot never even gets into the meeting. Starting it here makes one
+    bot run independent of how (or whether) the daemon was started.
+    """
+    if server_ready():
+        return True
+    if shutil.which("pulseaudio") is None:
+        logger.error("PulseAudio is not running and the `pulseaudio` daemon is not "
+                     "installed; audio (mic, recording, voice) is unavailable")
+        return False
+    logger.warning("PulseAudio is not running; starting a daemon")
+    try:
+        # Graceful first (clears its own state), then remove whatever a crash left behind.
+        subprocess.run(["pulseaudio", "--kill"], capture_output=True, text=True)
+        clear_stale_state()
+        result = subprocess.run(["pulseaudio", *DAEMON_ARGS], capture_output=True,
+                                text=True)
+    except OSError as exc:
+        logger.error("PulseAudio could not be started: %s", exc)
+        return False
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while time.monotonic() < deadline:
+        if server_ready():
+            logger.info("PulseAudio is running again")
+            return True
+        time.sleep(SERVER_POLL_SECONDS)
+    logger.error("PulseAudio did not come up within %.0fs (exit %s): %s", timeout_s,
+                 result.returncode, (result.stderr or "").strip()[:200])
+    return False
 
 
 def pactl(*args: str) -> str:
@@ -50,6 +163,7 @@ class NullSink:
 
     def create(self) -> None:
         require_tool("pactl")
+        ensure_server()          # a dead daemon would fail every sink (and wedge Chrome)
         self.module_id = pactl("load-module", "module-null-sink", f"sink_name={self.name}",
                                f"sink_properties=device.description={self.name}")
         logger.info("Null sink %s created (module %s)", self.name, self.module_id)

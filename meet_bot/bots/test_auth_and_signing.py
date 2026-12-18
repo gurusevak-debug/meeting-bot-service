@@ -45,10 +45,12 @@ class JoinAuthTests(APITestCase):
 
     def test_join_with_token_succeeds_and_signs_urls(self):
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.token.key}")
-        r = self.client.post(
-            "/api/bots/join/", {"meeting_url": "https://meet.google.com/abc-defg-hij"},
-            format="json",
-        )
+        # The bot process is spawned on transaction commit.
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self.client.post(
+                "/api/bots/join/", {"meeting_url": "https://meet.google.com/abc-defg-hij"},
+                format="json",
+            )
         self.assertEqual(r.status_code, 201)
         body = r.json()
         self.assertIn("token=", body["live_url"])

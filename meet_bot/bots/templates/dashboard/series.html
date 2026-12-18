@@ -1,0 +1,35 @@
+{% extends "dashboard/base.html" %}
+{% load display %}
+{% block title %}{{ title }} — Meet Bot{% endblock %}
+{% block content %}
+<h1>{{ title }}</h1>
+<p class="hint">Meet code {{ meeting_key }}</p>
+
+<form method="get" class="inline">
+  <label for="from">From</label><input type="date" id="from" name="from" value="{{ from }}">
+  <label for="to">To</label><input type="date" id="to" name="to" value="{{ to }}">
+  <button type="submit">Filter</button>
+</form>
+
+<table>
+  <caption>Every occurrence of {{ meeting_key }}, newest first</caption>
+  <thead><tr>
+    <th scope="col">Date</th><th scope="col">#</th><th scope="col">Start</th>
+    <th scope="col">Duration</th><th scope="col">Status</th><th scope="col">Links</th>
+  </tr></thead>
+  <tbody>
+  {% for row in rows %}
+    <tr>
+      <td>{{ row.meeting.occurrence_date|default:"-" }}</td>
+      <td>{{ row.meeting.occurrence_index }}</td>
+      <td>{{ row.meeting.started_at|local_time }}</td>
+      <td>{{ row.duration_ms|duration }}</td>
+      <td><span class="status status-{{ row.status }}">{{ row.status_label }}</span></td>
+      <td><a href="{% url 'dashboard:meeting' row.meeting.object_id %}">Open</a></td>
+    </tr>
+  {% empty %}
+    <tr><td colspan="6">No occurrences for this Meet code.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

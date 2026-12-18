@@ -1,9 +1,21 @@
 from rest_framework import serializers
 
+from django.conf import settings
+
 from .models import Bot, Meeting, Recording, Utterance
+from .services.occurrences import MAX_OPTION_ENTRIES, invalid_languages
 
 VOICE_STATUS_KEYS = ("state", "last_error", "updated_at")
 SYSTEM_PROMPT_NOT_SUPPORTED = "Not supported: the prompt is configured in the Cygnus workflow."
+
+
+def _validate_language_codes(codes: list[str]) -> list[str]:
+    """Normalize to lower case, drop duplicates, reject codes not allowed (Req 15.4)."""
+    normalized = list(dict.fromkeys(code.strip().lower() for code in codes))
+    bad = invalid_languages(normalized, settings.TRANSCRIPT_ALLOWED_LANGUAGES)
+    if bad:
+        raise serializers.ValidationError(f"Unsupported language code(s): {', '.join(bad)}.")
+    return normalized
 
 
 class MeetingSerializer(serializers.ModelSerializer):
@@ -105,6 +117,25 @@ class JoinRequestSerializer(serializers.Serializer):
         required=False, default=3600, min_value=10, max_value=86400
     )
     can_speak = serializers.BooleanField(required=False, default=False)
+    # Occurrence options (post-meeting-llm-transcript Req 17.1). Merged into the occurrence
+    # by the Join_Service; see bots/services/join.py.
+    title = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")
+    post_process = serializers.BooleanField(required=False, allow_null=True, default=None)
+    translate_to = serializers.ListField(child=serializers.CharField(max_length=8),
+                                         required=False, default=list,
+                                         max_length=MAX_OPTION_ENTRIES)
+    language_hints = serializers.ListField(child=serializers.CharField(max_length=8),
+                                           required=False, default=list,
+                                           max_length=MAX_OPTION_ENTRIES)
+    # Accepted and stored only; the outbound URL guard comes with webhooks (task 7.4).
+    callback_url = serializers.URLField(max_length=2048, required=False, allow_blank=True,
+                                        default="")
+
+    def validate_translate_to(self, value: list[str]) -> list[str]:
+        return _validate_language_codes(value)
+
+    def validate_language_hints(self, value: list[str]) -> list[str]:
+        return _validate_language_codes(value)
 
     def validate(self, attrs: dict) -> dict:
         # Key presence, any value (incl. null/""): older clients may still send it (Req 8.3).

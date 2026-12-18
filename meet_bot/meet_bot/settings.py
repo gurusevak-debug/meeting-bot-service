@@ -14,6 +14,8 @@ from pathlib import Path
 
 import environ
 
+from bots.google_meet.activity_js import MEET_TILE_SIGNAL_DEFAULT
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = BASE_DIR.parent  # the meet-bot/ folder, where .env lives
@@ -73,6 +75,182 @@ RECORDING_ENABLED = env.bool("RECORDING_ENABLED", default=True)
 # An empty RECORDINGS_DIR= (as in .env.example) means the default folder.
 RECORDINGS_DIR = Path(env("RECORDINGS_DIR", default="") or BASE_DIR / "recordings")
 RECORDING_SAMPLE_RATE = env.int("RECORDING_SAMPLE_RATE", default=16000)
+# Below this much free space (MB) in RECORDINGS_DIR a transcriber skips recording and flags
+# the meeting recording_skipped=low_disk; captions are still saved. 0 disables the check.
+RECORDING_MIN_FREE_MB = env.int("RECORDING_MIN_FREE_MB", default=1024)
+
+# ---- Occurrences and post-meeting transcripts (post-meeting-llm-transcript) ----
+# Every setting here is listed in .env.example and range-checked in bots/checks.py.
+# Default for a join's `post_process` when the request does not say.
+TRANSCRIPT_ENABLED = env.bool("TRANSCRIPT_ENABLED", default=True)
+# SECRET. OpenAI key for post-processing. Missing = joins still work, with a warning.
+TRANSCRIPT_LLM_API_KEY = env("TRANSCRIPT_LLM_API_KEY", default="")
+# ISO 639-1 codes accepted for `translate_to` and `language_hints`.
+TRANSCRIPT_ALLOWED_LANGUAGES = env.list(
+    "TRANSCRIPT_ALLOWED_LANGUAGES",
+    default=["en", "hi", "bn", "ta", "te", "mr", "gu", "kn", "ml", "pa", "ur",
+             "es", "fr", "de", "pt", "ar", "ja", "zh"],
+)
+# An ACTIVE occurrence with no live bot for this long is ended by the next join.
+TRANSCRIPT_STALE_MEETING_SECONDS = env.int("TRANSCRIPT_STALE_MEETING_SECONDS", default=300)
+# A running post-processing job whose heartbeat is older than this goes back to the queue.
+TRANSCRIPT_JOB_STALE_SECONDS = env.int("TRANSCRIPT_JOB_STALE_SECONDS", default=600)
+# Jobs one `run_transcript_worker` process runs at the same time.
+TRANSCRIPT_WORKER_CONCURRENCY = env.int("TRANSCRIPT_WORKER_CONCURRENCY", default=1)
+# How often the worker's sweeper runs (recording recovery, stale jobs, ...).
+TRANSCRIPT_RECOVERY_INTERVAL_SECONDS = env.int("TRANSCRIPT_RECOVERY_INTERVAL_SECONDS",
+                                               default=60)
+# A RECORDING row whose bot has not heartbeated for this long (and whose file stopped
+# growing for 120 s) is closed by the sweeper from the file itself.
+RECORDING_RECOVERY_GRACE_SECONDS = env.int("RECORDING_RECOVERY_GRACE_SECONDS", default=300)
+# Delay between "meeting finished" and the start of its transcribe_meeting job.
+TRANSCRIPT_START_DELAY_SECONDS = env.int("TRANSCRIPT_START_DELAY_SECONDS", default=30)
+# A starting worker waits this long for unapplied migrations, then exits with code 3.
+TRANSCRIPT_WORKER_MIGRATION_TIMEOUT_SECONDS = env.int(
+    "TRANSCRIPT_WORKER_MIGRATION_TIMEOUT_SECONDS", default=600)
+# An occurrence that ended abnormally less than this long ago is reopened by the next join.
+MEETING_REJOIN_GRACE_SECONDS = env.int("MEETING_REJOIN_GRACE_SECONDS", default=300)
+# IANA zone used for occurrence dates (and, later, every displayed time). Storage stays UTC
+# (TIME_ZONE below); changing this later does not change stored occurrence dates.
+DISPLAY_TIME_ZONE = env("DISPLAY_TIME_ZONE", default="UTC")
+# An admitted bot leaves (end reason `alone`) after this long with no human in the call;
+# 0 disables it. Bots of the occurrence and is_bot participants are not humans.
+LEAVE_WHEN_ALONE_SECONDS = env.int("LEAVE_WHEN_ALONE_SECONDS", default=120)
+# Before the first human shows up, the bot waits this long instead.
+LEAVE_WHEN_ALONE_INITIAL_SECONDS = env.int("LEAVE_WHEN_ALONE_INITIAL_SECONDS", default=900)
+# A listener claims the transcriber role after the occurrence has had no live transcriber for
+# this long. At least Bot.HEARTBEAT_TIMEOUT_SECONDS (60), checked by `manage.py check`.
+TRANSCRIBER_TAKEOVER_SECONDS = env.int("TRANSCRIBER_TAKEOVER_SECONDS", default=60)
+# How often the transcriber reads Meet's speaking-tile markers (Req 3.2). Allowed 0.2-1.0;
+# captions are still read once per the controller's poll interval.
+ACTIVITY_TICK_SECONDS = env.float("ACTIVITY_TICK_SECONDS", default=0.3)
+# Whether Meet exposes a per-tile speaking marker at all (design §3.1, Req 3.11). Set to
+# false once the DOM spike shows there is none: the bot then records caption-based activity
+# only, and no `tile_unavailable` flag is raised.
+MEET_TILE_SIGNAL = env.bool("MEET_TILE_SIGNAL", default=MEET_TILE_SIGNAL_DEFAULT)
+
+# ---- Post-meeting pipeline: VAD, turns, units (P23.5) ----
+# Energy VAD (bots/transcription/vad.py). A frame counts as speech when it is this many dB
+# above the adaptive noise floor...
+TRANSCRIPT_VAD_MARGIN_DB = env.float("TRANSCRIPT_VAD_MARGIN_DB", default=10.0)
+# ...and at least this loud in absolute terms (keeps room tone out of the transcript).
+TRANSCRIPT_VAD_ABS_MIN_DBFS = env.float("TRANSCRIPT_VAD_ABS_MIN_DBFS", default=-55.0)
+# A region stays open through dips shorter than this.
+TRANSCRIPT_VAD_HANGOVER_MS = env.int("TRANSCRIPT_VAD_HANGOVER_MS", default=300)
+# Regions shorter than this are dropped (a cough, a click).
+TRANSCRIPT_VAD_MIN_SPEECH_MS = env.int("TRANSCRIPT_VAD_MIN_SPEECH_MS", default=150)
+# Regions closer together than this become one.
+TRANSCRIPT_VAD_MERGE_GAP_MS = env.int("TRANSCRIPT_VAD_MERGE_GAP_MS", default=200)
+# Turn snapping (bots/transcription/turns.py): how far back a caption-based start may move
+# onto a real speech onset, and how far forward an end may move onto an offset.
+TRANSCRIPT_TURN_LOOKBACK_MS = env.int("TRANSCRIPT_TURN_LOOKBACK_MS", default=3000)
+TRANSCRIPT_TURN_LOOKAHEAD_MS = env.int("TRANSCRIPT_TURN_LOOKAHEAD_MS", default=2000)
+# Silence this long inside a turn splits it; turns closer than 1 s are merged.
+TRANSCRIPT_TURN_SPLIT_SILENCE_MS = env.int("TRANSCRIPT_TURN_SPLIT_SILENCE_MS", default=2000)
+TRANSCRIPT_TURN_MERGE_GAP_MS = env.int("TRANSCRIPT_TURN_MERGE_GAP_MS", default=1000)
+# Transcription units (bots/transcription/units.py): padding on each side of a unit, the
+# length below which a unit merges with a neighbour of the same speaker, and the hard
+# length limit per clip.
+TRANSCRIPT_UNIT_PAD_MS = env.int("TRANSCRIPT_UNIT_PAD_MS", default=200)
+TRANSCRIPT_UNIT_MIN_MS = env.int("TRANSCRIPT_UNIT_MIN_MS", default=700)
+TRANSCRIPT_UNIT_MAX_SECONDS = env.int("TRANSCRIPT_UNIT_MAX_SECONDS", default=120)
+TRANSCRIPT_UNIT_MERGE_WINDOW_MS = env.int("TRANSCRIPT_UNIT_MERGE_WINDOW_MS", default=3000)
+# A unit whose loudest frame is below this is silence: it is stored, never sent.
+TRANSCRIPT_SILENCE_DBFS = env.float("TRANSCRIPT_SILENCE_DBFS", default=-50.0)
+# Upload ceiling per clip, below OpenAI's 25 MB limit. `manage.py check` fails if
+# RECORDING_SAMPLE_RATE x TRANSCRIPT_UNIT_MAX_SECONDS x 2 bytes exceeds it.
+TRANSCRIPT_MAX_UPLOAD_BYTES = env.int("TRANSCRIPT_MAX_UPLOAD_BYTES", default=24 * 1024 * 1024)
+# Whether the bot's own (agent) speech is transcribed into the final transcript.
+TRANSCRIPT_INCLUDE_BOT_SPEECH = env.bool("TRANSCRIPT_INCLUDE_BOT_SPEECH", default=True)
+
+# ---- Post-meeting pipeline: model calls (P23.6) ----
+# Speech-to-text provider and model. No model name is hard-coded in the code (Req 9.9).
+TRANSCRIPT_LLM_PROVIDER = env("TRANSCRIPT_LLM_PROVIDER", default="openai")
+TRANSCRIPT_LLM_MODEL = env("TRANSCRIPT_LLM_MODEL", default="gpt-transcribe")
+# Per-attempt timeout; the LLM_Client retries up to 5 attempts with jittered backoff.
+TRANSCRIPT_LLM_TIMEOUT_SECONDS = env.int("TRANSCRIPT_LLM_TIMEOUT_SECONDS", default=120)
+TRANSCRIPT_LLM_MAX_CONCURRENCY = env.int("TRANSCRIPT_LLM_MAX_CONCURRENCY", default=4)
+# Cost estimate inputs. 0 means "price unknown"; the estimate is then 0.
+TRANSCRIPT_AUDIO_PRICE_PER_MINUTE = env.float("TRANSCRIPT_AUDIO_PRICE_PER_MINUTE",
+                                              default=0.0)
+# Text model (transliteration and translations). Empty = both steps are skipped.
+TRANSCRIPT_TEXT_PROVIDER = env("TRANSCRIPT_TEXT_PROVIDER", default="openai")
+TRANSCRIPT_TEXT_MODEL = env("TRANSCRIPT_TEXT_MODEL", default="")
+# SECRET. Falls back to TRANSCRIPT_LLM_API_KEY when empty.
+TRANSCRIPT_TEXT_API_KEY = env("TRANSCRIPT_TEXT_API_KEY", default="")
+TRANSCRIPT_TEXT_PRICE_IN_PER_MTOK = env.float("TRANSCRIPT_TEXT_PRICE_IN_PER_MTOK",
+                                              default=0.0)
+TRANSCRIPT_TEXT_PRICE_OUT_PER_MTOK = env.float("TRANSCRIPT_TEXT_PRICE_OUT_PER_MTOK",
+                                               default=0.0)
+# Default language hints and keywords for every meeting (the join can add its own).
+TRANSCRIPT_LANGUAGE_HINTS = env.list("TRANSCRIPT_LANGUAGE_HINTS", default=[])
+TRANSCRIPT_KEYWORDS = env.list("TRANSCRIPT_KEYWORDS", default=[])
+# `roman` transliterates Devanagari lines into Hinglish; `devanagari` keeps the script.
+TRANSCRIPT_HINDI_SCRIPT = env("TRANSCRIPT_HINDI_SCRIPT", default="roman")
+# How much of the previous unit's text goes into the next unit's prompt. 0 disables it and
+# lets the units of one recording run in parallel (Req 9.7).
+TRANSCRIPT_PROMPT_CONTEXT_CHARS = env.int("TRANSCRIPT_PROMPT_CONTEXT_CHARS", default=500)
+# Above this many words per second of clip the text is treated as invented (Req 10.5).
+TRANSCRIPT_MAX_WORDS_PER_SECOND = env.float("TRANSCRIPT_MAX_WORDS_PER_SECOND", default=6.0)
+# Caps per occurrence. The audio cap transcribes in time order and stops; an empty cost cap
+# means no cost limit (Req 11.8, 11.9).
+TRANSCRIPT_MAX_AUDIO_MINUTES = env.int("TRANSCRIPT_MAX_AUDIO_MINUTES", default=240)
+TRANSCRIPT_MAX_COST_PER_MEETING = env.float("TRANSCRIPT_MAX_COST_PER_MEETING", default=0.0)
+
+# ---- Translations and webhooks (P23.7) ----
+# Languages every finished transcript is translated into, on top of a join's translate_to.
+TRANSCRIPT_DEFAULT_TRANSLATIONS = env.list("TRANSCRIPT_DEFAULT_TRANSLATIONS", default=[])
+# Lines per translation request.
+TRANSCRIPT_TRANSLATION_BATCH_LINES = env.int("TRANSCRIPT_TRANSLATION_BATCH_LINES",
+                                             default=200)
+# SECRET. HMAC key for outbound webhooks. Empty = a join may not pass a callback_url.
+WEBHOOK_SIGNING_SECRET = env("WEBHOOK_SIGNING_SECRET", default="")
+# Hosts whose non-public addresses are allowed anyway (a receiver inside your network).
+WEBHOOK_ALLOWED_HOSTS = env.list("WEBHOOK_ALLOWED_HOSTS", default=[])
+
+# ---- Evidence and retention (P23.9) ----
+# Turn checks (re-transcribing one turn as evidence) per occurrence per hour.
+TURN_CHECK_MAX_PER_HOUR = env.int("TURN_CHECK_MAX_PER_HOUR", default=60)
+# Recording audio older than this many days is deleted by the retention job; 0 = never.
+AUDIO_RETENTION_DAYS = env.int("AUDIO_RETENTION_DAYS", default=30)
+# New occurrences start with evidence_hold, which keeps their audio until it is turned off.
+AUDIO_EVIDENCE_HOLD_DEFAULT = env.bool("AUDIO_EVIDENCE_HOLD_DEFAULT", default=True)
+# Keep the audio of occurrences that have no completed transcript yet.
+AUDIO_RETENTION_KEEP_UNPROCESSED = env.bool("AUDIO_RETENTION_KEEP_UNPROCESSED",
+                                            default=True)
+
+# ---- Logging ----
+# Without this, Python's "last resort" handler drops everything below WARNING, so a bot's
+# own log file (/tmp/meetbot_<id>.log) showed none of the INFO lines that explain what the
+# bot is doing - which made a stuck bot undiagnosable (2026-10-29). Our app logs at INFO
+# to the console; Django's request noise stays at WARNING.
+LOG_LEVEL = env("LOG_LEVEL", default="INFO")
+# One handler, on the root logger: our loggers only set their level and propagate, so a
+# record is printed exactly once and `assertLogs()` on the root logger still sees it.
+# Chatty third-party loggers are pinned to WARNING by name.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "standard": {"format": "%(asctime)s %(levelname)-7s %(name)s %(message)s"},
+    },
+    "handlers": {
+        "console": {"class": "logging.StreamHandler", "formatter": "standard",
+                    "level": "DEBUG"},
+    },
+    "loggers": {
+        "bots": {"level": LOG_LEVEL, "propagate": True},
+        "django": {"level": "WARNING", "propagate": True},
+        "django.request": {"level": "ERROR", "propagate": True},
+        "selenium": {"level": "WARNING", "propagate": True},
+        "urllib3": {"level": "WARNING", "propagate": True},
+        "websockets": {"level": "WARNING", "propagate": True},
+        "openai": {"level": "WARNING", "propagate": True},
+        "httpx": {"level": "WARNING", "propagate": True},
+        "httpcore": {"level": "WARNING", "propagate": True},
+    },
+    "root": {"handlers": ["console"], "level": "WARNING"},
+}
 
 # Application definition
 
@@ -95,6 +273,9 @@ REST_FRAMEWORK = {
     ],
     # We do NOT set DEFAULT_PERMISSION_CLASSES here — each view/action decides for itself
     # (see P4.3). This keeps read endpoints open, as documented in the README.
+    # `?format=` belongs to the transcript export endpoint (txt|md|srt|json), so DRF's
+    # renderer override of the same name is switched off; nothing in this project used it.
+    "URL_FORMAT_OVERRIDE": None,
 }
 
 MIDDLEWARE = [
@@ -130,6 +311,11 @@ TEMPLATES = [
 
 ASGI_APPLICATION = 'meet_bot.asgi.application'
 
+# The Dashboard's own login page (staff only); API clients use a DRF token instead.
+LOGIN_URL = "/dashboard/login/"
+LOGIN_REDIRECT_URL = "/dashboard/"
+LOGOUT_REDIRECT_URL = "/dashboard/login/"
+
 
 # Database
 # https://docs.djangoproject.com/en/5.1/ref/settings/#databases
@@ -146,8 +332,13 @@ if env("DATABASE_URL", default=""):
 
 # SQLite: start every atomic() with BEGIN IMMEDIATE so concurrent bot creators are serialized
 # by the single writer lock (the speaking-bot claim relies on this; see _lock_meeting_url).
+# `timeout` (seconds) makes a writer wait for the lock instead of failing at once with
+# "database is locked" now that bots, the API and the transcript worker all write.
+# SQLite stays dev-only; Compose uses Postgres.
 if DATABASES["default"]["ENGINE"] == "django.db.backends.sqlite3":
-    DATABASES["default"].setdefault("OPTIONS", {})["transaction_mode"] = "IMMEDIATE"
+    _sqlite_options = DATABASES["default"].setdefault("OPTIONS", {})
+    _sqlite_options["transaction_mode"] = "IMMEDIATE"
+    _sqlite_options["timeout"] = 20
 
 # Password validation
 # https://docs.djangoproject.com/en/5.1/ref/settings/#auth-password-validators
@@ -190,9 +381,18 @@ STATICFILES_DIRS = [
     ("novnc", "/usr/share/novnc"),   # exposes noVNC's JS at /static/novnc/...
 ]
 
+# WhiteNoise serves the Dashboard's CSS/JS. The manifest backend (hashed file names, far
+# future caching) needs `collectstatic` to have run; before that - local development and
+# `manage.py test` - fall back to the plain compressed backend so `{% static %}` still
+# resolves instead of raising.
+# Opt in with STATIC_MANIFEST=true *after* `collectstatic` (the Docker image does both);
+# local development and `manage.py test` render templates without a manifest.
+_STATIC_MANIFEST = env.bool("STATIC_MANIFEST", default=False)
 STORAGES = {
     "staticfiles": {
-        "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+        "BACKEND": ("whitenoise.storage.CompressedManifestStaticFilesStorage"
+                    if _STATIC_MANIFEST
+                    else "whitenoise.storage.CompressedStaticFilesStorage"),
     },
 }
 
