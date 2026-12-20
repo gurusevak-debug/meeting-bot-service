@@ -1,0 +1,1088 @@
+{
+  "info": {
+    "name": "Meet Bot API",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Meet Bot: send a bot into Google Meet, read meetings, bots and transcripts.\n\n**Before sending anything**\n1. Start the API: `venv/bin/python meet_bot/manage.py runserver 127.0.0.1:8000` (nothing listening = \"connect ECONNREFUSED\").\n2. collection > Variables: put your DRF token in the **Current value** of `token` (get it with `venv/bin/python meet_bot/manage.py drf_create_token <username>`). Current values stay on your machine; initial values sync to your Postman workspace. A wrong token gives **401 Invalid token** on every request, even the open ones.\n3. Set `meeting_url` (and `bot_name`) to the meeting to join.\n\n`baseUrl` is `http://127.0.0.1:8000` for `runserver` (use `:8001` if Cygnus runs on 8000; `https://localhost` for Docker, turn off SSL verification).\n\n**Getting `bot_id` / `meeting_id`**: send a **Join** request (starts a real bot), or **List bots** (picks the newest existing bot). Both save the ids for the other requests.\n\nA collection pre-request script stops a request with a clear error when `token`, `meeting_url` or a needed id is not set.\n\nDo not use **Run collection** on the whole collection: it would send all three Join requests and start real bots.\n\nMeetings and bots are read-only in this API: there is no update/delete/stop endpoint. A bot leaves on `max_seconds`, when the meeting ends, or when it is alone."
+  },
+  "auth": {
+    "type": "apikey",
+    "apikey": [
+      {
+        "key": "key",
+        "value": "Authorization",
+        "type": "string"
+      },
+      {
+        "key": "value",
+        "value": "Token {{token}}",
+        "type": "string"
+      },
+      {
+        "key": "in",
+        "value": "header",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://127.0.0.1:8000",
+      "description": "Meet Bot server"
+    },
+    {
+      "key": "token",
+      "value": "PASTE_YOUR_DRF_TOKEN",
+      "description": "manage.py drf_create_token <username>"
+    },
+    {
+      "key": "meeting_url",
+      "value": "https://meet.google.com/abc-defg-hij",
+      "description": "Google Meet link to join"
+    },
+    {
+      "key": "bot_name",
+      "value": "Meet Bot",
+      "description": "Name shown in the meeting"
+    },
+    {
+      "key": "bot_id",
+      "value": "",
+      "description": "Filled by a Join request"
+    },
+    {
+      "key": "meeting_id",
+      "value": "",
+      "description": "Filled by a Join request"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Join a meeting",
+      "description": "Start a bot. Pick one of the three bodies; all read the collection variables, so changing `meeting_url` once updates all of them.",
+      "item": [
+        {
+          "name": "Join - transcript only",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/bots/join/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "bots",
+                "join",
+                ""
+              ]
+            },
+            "description": "Sends a bot into the Google Meet. Returns **201** right away; the bot runs in the background (log: `/tmp/meetbot_<bot id>.log`). Admit the bot in Meet.\n\nThe Tests tab saves `bot_id` and `meeting_id` into the collection variables, so the other requests work without copy-paste.\n\n**Body fields** (edit the body or the collection variables):\n| Field | Type | Default | Notes |\n|---|---|---|---|\n| `meeting_url` | string | **required** | Google Meet link |\n| `name` | string | `Meet Bot` | Name shown in Meet (max 255) |\n| `max_seconds` | int | `3600` | 10 - 86400; the bot leaves after this |\n| `can_speak` | bool | `false` | `true` = bridge to the Cygnus voice agent (LiveKit) |\n| `title` | string | `\"\"` | Meeting title (max 200) |\n| `post_process` | bool / null | `null` | Post-meeting OpenAI transcript; null = `TRANSCRIPT_ENABLED` |\n| `language_hints` | list | `[]` | ISO 639-1 codes, e.g. `[\"hi\",\"en\"]` |\n| `translate_to` | list | `[]` | Languages to translate the final transcript into (needs `TRANSCRIPT_TEXT_MODEL`) |\n| `callback_url` | url | `\"\"` | Webhook when the transcript is ready (needs `WEBHOOK_SIGNING_SECRET`) |\n\nDo **not** send `system_prompt` (400: the prompt lives in the Cygnus workflow).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"meeting_url\": \"{{meeting_url}}\",\n  \"name\": \"{{bot_name}}\",\n  \"max_seconds\": 3600\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const code = pm.response.code;",
+                  "pm.test('Bot created (201)', () => pm.expect(code).to.eql(201));",
+                  "if (code === 201) {",
+                  "  const b = pm.response.json();",
+                  "  pm.collectionVariables.set('bot_id', b.object_id);",
+                  "  pm.collectionVariables.set('meeting_id', b.meeting);",
+                  "  console.log('Saved bot_id =', b.object_id, ' meeting_id =', b.meeting);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": [
+            {
+              "name": "201 Created",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/bots/join/",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "bots",
+                    "join",
+                    ""
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"meeting_url\": \"{{meeting_url}}\",\n  \"name\": \"{{bot_name}}\",\n  \"max_seconds\": 3600\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Created",
+              "code": 201,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "body": "{\n  \"object_id\": \"bot_AbC123xyz\",\n  \"meeting\": \"mtg_XyZ789abc\",\n  \"name\": \"Meet Bot\",\n  \"role\": \"transcriber\",\n  \"state\": \"ready\",\n  \"created_at\": \"2026-12-18T10:00:00Z\",\n  \"updated_at\": \"2026-12-18T10:00:00Z\",\n  \"can_speak\": false,\n  \"voice\": {},\n  \"title\": \"Weekly sync\",\n  \"occurrence_date\": \"2026-12-18\",\n  \"occurrence_index\": 1,\n  \"occurrence_outcome\": \"created\",\n  \"warnings\": [],\n  \"status_url\": \"/api/bots/bot_AbC123xyz/\",\n  \"transcript_url\": \"/api/meetings/mtg_XyZ789abc/transcript/\",\n  \"recordings_url\": \"/api/meetings/mtg_XyZ789abc/recordings/\",\n  \"live_url\": \"/api/bots/bot_AbC123xyz/live/?token=<access token>\",\n  \"talk_url\": \"/api/bots/bot_AbC123xyz/talk/?token=<access token>\",\n  \"session_url\": \"/api/bots/bot_AbC123xyz/session/?token=<access token>\"\n}",
+              "cookie": []
+            },
+            {
+              "name": "400 Bad request",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/bots/join/",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "bots",
+                    "join",
+                    ""
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"meeting_url\": \"{{meeting_url}}\",\n  \"name\": \"{{bot_name}}\",\n  \"max_seconds\": 3600\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Bad Request",
+              "code": 400,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "body": "{\n  \"meeting_url\": [\n    \"This field is required.\"\n  ]\n}",
+              "cookie": []
+            },
+            {
+              "name": "401 No token",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/bots/join/",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "bots",
+                    "join",
+                    ""
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"meeting_url\": \"{{meeting_url}}\",\n  \"name\": \"{{bot_name}}\",\n  \"max_seconds\": 3600\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Unauthorized",
+              "code": 401,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "body": "{\n  \"detail\": \"Authentication credentials were not provided.\"\n}",
+              "cookie": []
+            }
+          ],
+          "protocolProfileBehavior": {}
+        },
+        {
+          "name": "Join - speaking bot (Cygnus voice)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/bots/join/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "bots",
+                "join",
+                ""
+              ]
+            },
+            "description": "Same as above with `can_speak: true`: the bot joins the LiveKit room and the Cygnus agent speaks in the meeting.\n\n- **503** `Voice is not configured.` lists the missing settings (TOKEN_MODE / LIVEKIT_* / CYGNUS_*).\n- **409** `Meeting already has a speaking bot.` - only one speaking bot per meeting.\n\nThen poll **Get bot status** and watch `voice.state`: connecting -> connected.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"meeting_url\": \"{{meeting_url}}\",\n  \"name\": \"{{bot_name}}\",\n  \"max_seconds\": 3600,\n  \"can_speak\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const code = pm.response.code;",
+                  "pm.test('Bot created (201)', () => pm.expect(code).to.eql(201));",
+                  "if (code === 201) {",
+                  "  const b = pm.response.json();",
+                  "  pm.collectionVariables.set('bot_id', b.object_id);",
+                  "  pm.collectionVariables.set('meeting_id', b.meeting);",
+                  "  console.log('Saved bot_id =', b.object_id, ' meeting_id =', b.meeting);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "response": [
+            {
+              "name": "201 Created",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/bots/join/",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "bots",
+                    "join",
+                    ""
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"meeting_url\": \"{{meeting_url}}\",\n  \"name\": \"{{bot_name}}\",\n  \"max_seconds\": 3600,\n  \"can_speak\": true\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Created",
+              "code": 201,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "body": "{\n  \"object_id\": \"bot_AbC123xyz\",\n  \"meeting\": \"mtg_XyZ789abc\",\n  \"name\": \"Meet Bot\",\n  \"role\": \"transcriber\",\n  \"state\": \"ready\",\n  \"created_at\": \"2026-12-18T10:00:00Z\",\n  \"updated_at\": \"2026-12-18T10:00:00Z\",\n  \"can_speak\": true,\n  \"voice\": {},\n  \"title\": \"Weekly sync\",\n  \"occurrence_date\": \"2026-12-18\",\n  \"occurrence_index\": 1,\n  \"occurrence_outcome\": \"created\",\n  \"warnings\": [],\n  \"status_url\": \"/api/bots/bot_AbC123xyz/\",\n  \"transcript_url\": \"/api/meetings/mtg_XyZ789abc/transcript/\",\n  \"recordings_url\": \"/api/meetings/mtg_XyZ789abc/recordings/\",\n  \"live_url\": \"/api/bots/bot_AbC123xyz/live/?token=<access token>\",\n  \"talk_url\": \"/api/bots/bot_AbC123xyz/talk/?token=<access token>\",\n  \"session_url\": \"/api/bots/bot_AbC123xyz/session/?token=<access token>\"\n}",
+              "cookie": []
+            },
+            {
+              "name": "409 Speaking bot exists",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/bots/join/",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "bots",
+                    "join",
+                    ""
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"meeting_url\": \"{{meeting_url}}\",\n  \"name\": \"{{bot_name}}\",\n  \"max_seconds\": 3600,\n  \"can_speak\": true\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Conflict",
+              "code": 409,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "body": "{\n  \"detail\": \"Meeting already has a speaking bot.\",\n  \"speaking_bot\": \"bot_AbC123xyz\"\n}",
+              "cookie": []
+            },
+            {
+              "name": "503 Voice not configured",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/bots/join/",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "bots",
+                    "join",
+                    ""
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"meeting_url\": \"{{meeting_url}}\",\n  \"name\": \"{{bot_name}}\",\n  \"max_seconds\": 3600,\n  \"can_speak\": true\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Service Unavailable",
+              "code": 503,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "body": "{\n  \"detail\": \"Voice is not configured.\",\n  \"problems\": [\n    {\n      \"setting\": \"LIVEKIT_API_KEY\",\n      \"reason\": \"is empty\"\n    }\n  ]\n}",
+              "cookie": []
+            }
+          ],
+          "protocolProfileBehavior": {}
+        },
+        {
+          "name": "Join - all options",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/bots/join/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "bots",
+                "join",
+                ""
+              ]
+            },
+            "description": "Every field the join API accepts. Remove what you don't need.\n\n`callback_url` needs `WEBHOOK_SIGNING_SECRET` in `.env`, otherwise 400 - it is left empty here.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"meeting_url\": \"{{meeting_url}}\",\n  \"name\": \"{{bot_name}}\",\n  \"max_seconds\": 3600,\n  \"can_speak\": false,\n  \"title\": \"Weekly sync\",\n  \"post_process\": true,\n  \"language_hints\": [\n    \"hi\",\n    \"en\"\n  ],\n  \"translate_to\": [\n    \"en\"\n  ],\n  \"callback_url\": \"\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const code = pm.response.code;",
+                  "pm.test('Bot created (201)', () => pm.expect(code).to.eql(201));",
+                  "if (code === 201) {",
+                  "  const b = pm.response.json();",
+                  "  pm.collectionVariables.set('bot_id', b.object_id);",
+                  "  pm.collectionVariables.set('meeting_id', b.meeting);",
+                  "  console.log('Saved bot_id =', b.object_id, ' meeting_id =', b.meeting);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "protocolProfileBehavior": {}
+        }
+      ]
+    },
+    {
+      "name": "2. Bots",
+      "item": [
+        {
+          "name": "List bots (saves newest bot_id / meeting_id)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/bots/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "bots",
+                ""
+              ]
+            },
+            "description": "Every bot, newest state included."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "// Save the newest bot so the bot/meeting requests below work without a new Join.",
+                  "const bots = pm.response.code === 200 ? pm.response.json() : [];",
+                  "if (Array.isArray(bots) && bots.length) {",
+                  "  const newest = bots.reduce((a, b) => (a.created_at > b.created_at ? a : b));",
+                  "  pm.collectionVariables.set('bot_id', newest.object_id);",
+                  "  pm.collectionVariables.set('meeting_id', newest.meeting);",
+                  "  console.log('Saved bot_id =', newest.object_id, ' meeting_id =', newest.meeting);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get bot status",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/bots/{{bot_id}}/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "bots",
+                "{{bot_id}}",
+                ""
+              ]
+            },
+            "description": "State (`ready` / `joining` / `joined` / `ended` / `failed`), role (transcriber/listener) and, for speaking bots, `voice` = `{state, last_error, updated_at}`."
+          },
+          "response": [
+            {
+              "name": "200 OK",
+              "originalRequest": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/api/bots/{{bot_id}}/",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "bots",
+                    "{{bot_id}}",
+                    ""
+                  ]
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "body": "{\n  \"object_id\": \"bot_AbC123xyz\",\n  \"meeting\": \"mtg_XyZ789abc\",\n  \"name\": \"Meet Bot\",\n  \"role\": \"transcriber\",\n  \"state\": \"joined\",\n  \"created_at\": \"2026-12-18T10:00:00Z\",\n  \"updated_at\": \"2026-12-18T10:00:00Z\",\n  \"can_speak\": false,\n  \"voice\": {}\n}",
+              "cookie": []
+            }
+          ]
+        },
+        {
+          "name": "Get bot transcript (live captions)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/bots/{{bot_id}}/transcript/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "bots",
+                "{{bot_id}}",
+                "transcript",
+                ""
+              ]
+            },
+            "description": "Caption lines of the bot's meeting: `speaker`, `text`, `timestamp_ms`, `duration_ms`, `is_final`."
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Meetings",
+      "item": [
+        {
+          "name": "List meetings",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/meetings/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "meetings",
+                ""
+              ]
+            },
+            "description": "All meeting occurrences (one row per sitting of a Meet link)."
+          },
+          "response": [
+            {
+              "name": "200 OK",
+              "originalRequest": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/api/meetings/",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "meetings",
+                    ""
+                  ]
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "body": "[\n  {\n    \"object_id\": \"mtg_XyZ789abc\",\n    \"meeting_url\": \"https://meet.google.com/abc-defg-hij\",\n    \"state\": \"active\",\n    \"created_at\": \"2026-12-18T10:00:00Z\",\n    \"updated_at\": \"2026-12-18T10:05:00Z\",\n    \"ended_at\": null\n  }\n]",
+              "cookie": []
+            }
+          ]
+        },
+        {
+          "name": "Get meeting",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/meetings/{{meeting_id}}/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "meetings",
+                "{{meeting_id}}",
+                ""
+              ]
+            },
+            "description": "One meeting by `object_id`."
+          }
+        },
+        {
+          "name": "Get meeting transcript (live captions)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/meetings/{{meeting_id}}/transcript/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "meetings",
+                "{{meeting_id}}",
+                "transcript",
+                ""
+              ]
+            },
+            "description": "The caption transcript shared by every bot in this occurrence."
+          }
+        },
+        {
+          "name": "List occurrences of a Meet link",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/occurrences/?meeting_url={{meeting_url}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "occurrences",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "meeting_url",
+                  "value": "{{meeting_url}}",
+                  "description": "Meet link (any URL variant matches)"
+                },
+                {
+                  "key": "date",
+                  "value": "2026-12-18",
+                  "description": "One day, YYYY-MM-DD",
+                  "disabled": true
+                },
+                {
+                  "key": "from",
+                  "value": "2026-12-01",
+                  "description": "From date, YYYY-MM-DD",
+                  "disabled": true
+                },
+                {
+                  "key": "to",
+                  "value": "2026-12-31",
+                  "description": "To date, YYYY-MM-DD",
+                  "disabled": true
+                },
+                {
+                  "key": "page_size",
+                  "value": "50",
+                  "description": "Max 200",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Every sitting of one Meet link, newest first, with transcript status. Filters are optional; turn them on in Params."
+          }
+        },
+        {
+          "name": "Get meeting recordings",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/meetings/{{meeting_id}}/recordings/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "meetings",
+                "{{meeting_id}}",
+                "recordings",
+                ""
+              ]
+            },
+            "description": "WAV recordings of this meeting (token required)."
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Post-meeting transcript (OpenAI)",
+      "description": "Needs the transcript worker (`manage.py run_transcript_worker`) and OpenAI credits.",
+      "item": [
+        {
+          "name": "Best transcript",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/meetings/{{meeting_id}}/best-transcript/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "meetings",
+                "{{meeting_id}}",
+                "best-transcript",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "lang",
+                  "value": "en",
+                  "description": "Translated language (optional)",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "The final transcript if there is one, else the caption draft."
+          }
+        },
+        {
+          "name": "Final transcript",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/meetings/{{meeting_id}}/final-transcript/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "meetings",
+                "{{meeting_id}}",
+                "final-transcript",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "version",
+                  "value": "1",
+                  "description": "Version number (optional)",
+                  "disabled": true
+                },
+                {
+                  "key": "lang",
+                  "value": "en",
+                  "description": "Translated language (optional)",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "The current final version, or a given one."
+          }
+        },
+        {
+          "name": "Processing status",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/meetings/{{meeting_id}}/processing/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "meetings",
+                "{{meeting_id}}",
+                "processing",
+                ""
+              ]
+            },
+            "description": "Job state, attempts, errors and cost of the post-processing."
+          }
+        },
+        {
+          "name": "Reprocess",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/meetings/{{meeting_id}}/reprocess/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "meetings",
+                "{{meeting_id}}",
+                "reprocess",
+                ""
+              ]
+            },
+            "description": "Queue a new transcript version (e.g. after adding OpenAI credits).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reuse_unit_results\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {}
+        },
+        {
+          "name": "Request translation",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/meetings/{{meeting_id}}/translations/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "meetings",
+                "{{meeting_id}}",
+                "translations",
+                ""
+              ]
+            },
+            "description": "Translate a finished version (needs `TRANSCRIPT_TEXT_MODEL`). `version` is optional.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"language\": \"en\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "protocolProfileBehavior": {}
+        },
+        {
+          "name": "Export transcript",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/meetings/{{meeting_id}}/export/?format=txt",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "meetings",
+                "{{meeting_id}}",
+                "export",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "format",
+                  "value": "txt",
+                  "description": "txt | md | srt | json"
+                },
+                {
+                  "key": "lang",
+                  "value": "en",
+                  "description": "Translated language (optional)",
+                  "disabled": true
+                },
+                {
+                  "key": "version",
+                  "value": "1",
+                  "description": "Version number (optional)",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Download as txt, md, srt or json."
+          }
+        },
+        {
+          "name": "People (attendance + talk time)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/meetings/{{meeting_id}}/people/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "meetings",
+                "{{meeting_id}}",
+                "people",
+                ""
+              ]
+            },
+            "description": "Who was there and who spoke."
+          }
+        },
+        {
+          "name": "Evidence",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/meetings/{{meeting_id}}/evidence/",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "meetings",
+                "{{meeting_id}}",
+                "evidence",
+                ""
+              ]
+            },
+            "description": "Speaker events, presence and turns behind the transcript."
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Recordings",
+      "item": [
+        {
+          "name": "List recordings by Meet link",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/recordings/?meeting_url={{meeting_url}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "recordings",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "meeting_url",
+                  "value": "{{meeting_url}}",
+                  "description": "Meet link"
+                },
+                {
+                  "key": "meeting",
+                  "value": "{{meeting_id}}",
+                  "description": "Or one meeting object_id",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Recordings of every occurrence of a Meet link."
+          }
+        }
+      ]
+    }
+  ],
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Stop with a clear message instead of a confusing 401 / 404 from the server.",
+          "const token = pm.variables.get('token');",
+          "if (!token || token === 'PASTE_YOUR_DRF_TOKEN') {",
+          "  throw new Error('Set the \"token\" variable first (collection > Variables > Current value). '",
+          "    + 'Get it with: venv/bin/python meet_bot/manage.py drf_create_token <username>');",
+          "}",
+          "const url = pm.request.url.toString();",
+          "for (const name of ['bot_id', 'meeting_id']) {",
+          "  if (url.includes('{{' + name + '}}') && !pm.variables.get(name)) {",
+          "    throw new Error('\"' + name + '\" is empty. Send \"List bots\" (picks the newest bot) or a Join request first, '",
+          "      + 'or set it in collection > Variables.');",
+          "  }",
+          "}",
+          "if (pm.request.method === 'POST' && url.includes('/api/bots/join/')) {",
+          "  const meetingUrl = pm.variables.get('meeting_url') || '';",
+          "  if (!meetingUrl || meetingUrl.includes('abc-defg-hij')) {",
+          "    throw new Error('Set \"meeting_url\" to a real Google Meet link before joining.');",
+          "  }",
+          "}"
+        ]
+      }
+    }
+  ]
+}

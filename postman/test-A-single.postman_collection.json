@@ -1,0 +1,16 @@
+{
+  "info": {
+    "name": "Meet Bot test A",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "List meetings",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "http://127.0.0.1:8000/api/meetings/"
+      }
+    }
+  ]
+}

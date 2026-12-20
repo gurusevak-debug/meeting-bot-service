@@ -1,0 +1,413 @@
+{
+  "info": {
+    "name": "Meet Bot test C",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "1. Join a meeting",
+      "item": [
+        {
+          "name": "Join - transcript only",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/bots/join/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"meeting_url\": \"{{meeting_url}}\",\n  \"name\": \"{{bot_name}}\",\n  \"max_seconds\": 3600\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const code = pm.response.code;",
+                  "pm.test('Bot created (201)', () => pm.expect(code).to.eql(201));",
+                  "if (code === 201) {",
+                  "  const b = pm.response.json();",
+                  "  pm.collectionVariables.set('bot_id', b.object_id);",
+                  "  pm.collectionVariables.set('meeting_id', b.meeting);",
+                  "  console.log('Saved bot_id =', b.object_id, ' meeting_id =', b.meeting);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Join - speaking bot (Cygnus voice)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/bots/join/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"meeting_url\": \"{{meeting_url}}\",\n  \"name\": \"{{bot_name}}\",\n  \"max_seconds\": 3600,\n  \"can_speak\": true\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const code = pm.response.code;",
+                  "pm.test('Bot created (201)', () => pm.expect(code).to.eql(201));",
+                  "if (code === 201) {",
+                  "  const b = pm.response.json();",
+                  "  pm.collectionVariables.set('bot_id', b.object_id);",
+                  "  pm.collectionVariables.set('meeting_id', b.meeting);",
+                  "  console.log('Saved bot_id =', b.object_id, ' meeting_id =', b.meeting);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Join - all options",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/bots/join/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"meeting_url\": \"{{meeting_url}}\",\n  \"name\": \"{{bot_name}}\",\n  \"max_seconds\": 3600,\n  \"can_speak\": false,\n  \"title\": \"Weekly sync\",\n  \"post_process\": true,\n  \"language_hints\": [\n    \"hi\",\n    \"en\"\n  ],\n  \"translate_to\": [\n    \"en\"\n  ],\n  \"callback_url\": \"\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const code = pm.response.code;",
+                  "pm.test('Bot created (201)', () => pm.expect(code).to.eql(201));",
+                  "if (code === 201) {",
+                  "  const b = pm.response.json();",
+                  "  pm.collectionVariables.set('bot_id', b.object_id);",
+                  "  pm.collectionVariables.set('meeting_id', b.meeting);",
+                  "  console.log('Saved bot_id =', b.object_id, ' meeting_id =', b.meeting);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "2. Bots",
+      "item": [
+        {
+          "name": "List bots",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/bots/"
+          }
+        },
+        {
+          "name": "Get bot status",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/bots/{{bot_id}}/"
+          }
+        },
+        {
+          "name": "Get bot transcript (live captions)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/bots/{{bot_id}}/transcript/"
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Meetings",
+      "item": [
+        {
+          "name": "List meetings",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/meetings/"
+          }
+        },
+        {
+          "name": "Get meeting",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/meetings/{{meeting_id}}/"
+          }
+        },
+        {
+          "name": "Get meeting transcript (live captions)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/meetings/{{meeting_id}}/transcript/"
+          }
+        },
+        {
+          "name": "List occurrences of a Meet link",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/occurrences/?meeting_url={{meeting_url}}"
+          }
+        },
+        {
+          "name": "Get meeting recordings",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/meetings/{{meeting_id}}/recordings/"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Post-meeting transcript (OpenAI)",
+      "item": [
+        {
+          "name": "Best transcript",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/meetings/{{meeting_id}}/best-transcript/"
+          }
+        },
+        {
+          "name": "Final transcript",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/meetings/{{meeting_id}}/final-transcript/"
+          }
+        },
+        {
+          "name": "Processing status",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/meetings/{{meeting_id}}/processing/"
+          }
+        },
+        {
+          "name": "Reprocess",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/meetings/{{meeting_id}}/reprocess/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reuse_unit_results\": false\n}"
+            }
+          }
+        },
+        {
+          "name": "Request translation",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/api/meetings/{{meeting_id}}/translations/",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"language\": \"en\"\n}"
+            }
+          }
+        },
+        {
+          "name": "Export transcript",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/meetings/{{meeting_id}}/export/?format=txt"
+          }
+        },
+        {
+          "name": "People (attendance + talk time)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/meetings/{{meeting_id}}/people/"
+          }
+        },
+        {
+          "name": "Evidence",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/meetings/{{meeting_id}}/evidence/"
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Recordings",
+      "item": [
+        {
+          "name": "List recordings by Meet link",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Token {{token}}"
+              }
+            ],
+            "url": "{{baseUrl}}/api/recordings/?meeting_url={{meeting_url}}"
+          }
+        }
+      ]
+    }
+  ],
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://127.0.0.1:8000"
+    },
+    {
+      "key": "token",
+      "value": "PASTE_YOUR_DRF_TOKEN"
+    },
+    {
+      "key": "meeting_url",
+      "value": "https://meet.google.com/abc-defg-hij"
+    },
+    {
+      "key": "bot_name",
+      "value": "Meet Bot"
+    },
+    {
+      "key": "bot_id",
+      "value": ""
+    },
+    {
+      "key": "meeting_id",
+      "value": ""
+    }
+  ]
+}

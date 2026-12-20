@@ -1,0 +1,163 @@
+# Meet Bot API - REST Client file (VS Code extension "REST Client", humao.rest-client).
+# Runs fully locally: no Postman account or cloud.
+#
+# How to use
+#   1. Start the API:  venv/bin/python meet_bot/manage.py runserver 127.0.0.1:8000
+#   2. Put your DRF token in postman/.env (git-ignored) as:  MEETBOT_TOKEN=<token>
+#      Get one with:  venv/bin/python meet_bot/manage.py drf_create_token <username>
+#   3. Click "Send Request" above "List bots" first: it saves the newest bot's
+#      id and meeting id, which every request below uses.
+#   4. Click "Send Request" above any other request. The response opens on the right.
+#
+# A wrong or missing token gives 401 "Invalid token." on every request.
+
+@baseUrl = http://127.0.0.1:8000
+@token = {{$dotenv MEETBOT_TOKEN}}
+
+# The Meet link to join. Change it before sending a Join request:
+# a Join starts a real bot (Chrome) that tries to enter this meeting.
+@meetingUrl = https://meet.google.com/abc-defg-hij
+@botName = Meet Bot
+
+# Filled from the "List bots" response: the newest bot (after a Join, that is the
+# new bot - send "List bots" again). You can also paste an id here instead.
+@botId = {{listBots.response.body.$[-1:].object_id}}
+@meetingId = {{listBots.response.body.$[-1:].meeting}}
+
+
+### List bots (send this first: it fills botId and meetingId)
+# @name listBots
+GET {{baseUrl}}/api/bots/
+Authorization: Token {{token}}
+
+
+############################## 1. Join a meeting ##############################
+# Returns 201 with object_id (bot id) and meeting (meeting id) right away; the bot
+# joins in the background. Then send "List bots" again to use the new bot below.
+# max_seconds: 10-86400. 409 = the meeting already has a speaking bot.
+
+### Join - transcript only
+POST {{baseUrl}}/api/bots/join/
+Authorization: Token {{token}}
+Content-Type: application/json
+
+{
+  "meeting_url": "{{meetingUrl}}",
+  "name": "{{botName}}",
+  "max_seconds": 3600
+}
+
+### Join - speaking bot (Cygnus voice agent; 503 if voice is not configured)
+POST {{baseUrl}}/api/bots/join/
+Authorization: Token {{token}}
+Content-Type: application/json
+
+{
+  "meeting_url": "{{meetingUrl}}",
+  "name": "{{botName}}",
+  "max_seconds": 3600,
+  "can_speak": true
+}
+
+### Join - all options (callback_url needs WEBHOOK_SIGNING_SECRET; translate_to needs TRANSCRIPT_TEXT_MODEL)
+POST {{baseUrl}}/api/bots/join/
+Authorization: Token {{token}}
+Content-Type: application/json
+
+{
+  "meeting_url": "{{meetingUrl}}",
+  "name": "{{botName}}",
+  "max_seconds": 3600,
+  "can_speak": false,
+  "title": "Weekly sync",
+  "post_process": true,
+  "language_hints": ["hi", "en"],
+  "translate_to": ["en"],
+  "callback_url": ""
+}
+
+
+################################### 2. Bots ###################################
+
+### Get bot status
+GET {{baseUrl}}/api/bots/{{botId}}/
+Authorization: Token {{token}}
+
+### Get bot transcript (live captions)
+GET {{baseUrl}}/api/bots/{{botId}}/transcript/
+Authorization: Token {{token}}
+
+
+################################# 3. Meetings #################################
+
+### List meetings
+GET {{baseUrl}}/api/meetings/
+Authorization: Token {{token}}
+
+### Get meeting
+GET {{baseUrl}}/api/meetings/{{meetingId}}/
+Authorization: Token {{token}}
+
+### Get meeting transcript (live captions)
+GET {{baseUrl}}/api/meetings/{{meetingId}}/transcript/
+Authorization: Token {{token}}
+
+### List occurrences of a Meet link (optional: &date=YYYY-MM-DD or &from=...&to=...)
+GET {{baseUrl}}/api/occurrences/?meeting_url={{meetingUrl}}
+Authorization: Token {{token}}
+
+### Get meeting recordings
+GET {{baseUrl}}/api/meetings/{{meetingId}}/recordings/
+Authorization: Token {{token}}
+
+
+################### 4. Post-meeting transcript (worker + OpenAI) ###################
+
+### Best transcript (final if there is one, else the caption draft; optional ?lang=en)
+GET {{baseUrl}}/api/meetings/{{meetingId}}/best-transcript/
+Authorization: Token {{token}}
+
+### Final transcript (404 until the worker has made one; optional ?version=1&lang=en)
+GET {{baseUrl}}/api/meetings/{{meetingId}}/final-transcript/
+Authorization: Token {{token}}
+
+### Processing status
+GET {{baseUrl}}/api/meetings/{{meetingId}}/processing/
+Authorization: Token {{token}}
+
+### Reprocess (queues a new transcript version: uses OpenAI credits)
+POST {{baseUrl}}/api/meetings/{{meetingId}}/reprocess/
+Authorization: Token {{token}}
+Content-Type: application/json
+
+{
+  "reuse_unit_results": false
+}
+
+### Request translation (needs TRANSCRIPT_TEXT_MODEL: uses OpenAI credits)
+POST {{baseUrl}}/api/meetings/{{meetingId}}/translations/
+Authorization: Token {{token}}
+Content-Type: application/json
+
+{
+  "language": "en"
+}
+
+### Export transcript (format: txt | md | srt | json)
+GET {{baseUrl}}/api/meetings/{{meetingId}}/export/?format=txt
+Authorization: Token {{token}}
+
+### People (attendance + talk time)
+GET {{baseUrl}}/api/meetings/{{meetingId}}/people/
+Authorization: Token {{token}}
+
+### Evidence
+GET {{baseUrl}}/api/meetings/{{meetingId}}/evidence/
+Authorization: Token {{token}}
+
+
+################################# 5. Recordings #################################
+
+### List recordings by Meet link
+GET {{baseUrl}}/api/recordings/?meeting_url={{meetingUrl}}
+Authorization: Token {{token}}
