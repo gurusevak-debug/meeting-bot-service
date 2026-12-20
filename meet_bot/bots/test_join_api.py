@@ -162,13 +162,16 @@ class SpeakingBotConflictTests(AuthenticatedJoinTestCase):
                                   state=Bot.State.JOINED, can_speak=True,
                                   last_heartbeat=timezone.now())
 
-    def test_second_speaking_bot_returns_409_naming_the_existing_bot(self):
+    def test_second_speaking_bot_joins_as_a_silent_listener(self):
         existing = self._live_speaking_bot()
         r = self.join({"meeting_url": MEET_URL, "can_speak": True})
-        self.assertEqual(r.status_code, 409, r.content)
-        self.assertEqual(r.json(), {"detail": "Meeting already has a speaking bot.",
-                                    "speaking_bot": existing.object_id})
-        self.assert_nothing_created(meetings=1, bots=1)
+        self.assertEqual(r.status_code, 201, r.content)
+        body = r.json()
+        self.assertEqual(body["role"], "listener")
+        self.assertFalse(Bot.objects.get(object_id=body["object_id"]).can_speak)
+        self.assertTrue(any(w.startswith("speaking_off:") for w in body["warnings"]))
+        existing.refresh_from_db()
+        self.assertTrue(existing.can_speak)
 
     def test_non_speaking_bot_is_not_blocked_by_a_speaking_bot(self):
         self._live_speaking_bot()
@@ -393,13 +396,11 @@ class SpawnOnCommitTests(AuthenticatedJoinTestCase):
         self.assertEqual(self.mock_spawn.call_args.args[0].object_id, r.json()["object_id"])
 
     def test_rejected_join_registers_no_spawn(self):
-        meeting = Meeting.objects.create(meeting_url=MEET_URL)
-        Bot.objects.create(meeting=meeting, role=Bot.Role.TRANSCRIBER, state=Bot.State.JOINED,
-                           can_speak=True, last_heartbeat=timezone.now())
         with self.captureOnCommitCallbacks(execute=True) as callbacks:
-            r = self.client.post(JOIN_URL, {"meeting_url": MEET_URL, "can_speak": True},
+            r = self.client.post(JOIN_URL, {"meeting_url": MEET_URL,
+                                            "translate_to": ["zz-not-a-language"]},
                                  format="json")
-        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.status_code, 400)
         self.assertEqual(callbacks, [])
         self.mock_spawn.assert_not_called()
 

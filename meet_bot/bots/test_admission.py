@@ -109,6 +109,19 @@ class AdmissionSignalTests(SimpleTestCase):
         page = FakePage([LOBBY_SELECTORS[1], TILE_SELECTOR])
         self.assertFalse(adapter_for(page).is_in_meeting())
 
+    def test_the_waiting_room_is_not_the_meeting(self):
+        # Meet's 2026-12 waiting room already shows "Leave call" and "Chat with everyone";
+        # only its message tells it apart. Seen in a real meeting on 2026-12-20.
+        adapter = adapter_for(FakePage([LEAVE_CALL, PEOPLE_BUTTONS]))
+        adapter.driver.find_element.return_value = mock.Mock(
+            text="Please wait until a meeting host brings you into the call\nGuru Bot")
+        self.assertFalse(adapter.is_in_meeting())
+
+    def test_the_call_toolbar_counts_once_the_waiting_message_is_gone(self):
+        adapter = adapter_for(FakePage([LEAVE_CALL]))
+        adapter.driver.find_element.return_value = mock.Mock(text="Guru Bot\nYou\nLeave call")
+        self.assertTrue(adapter.is_in_meeting())
+
     def test_no_driver_is_not_in_the_meeting(self):
         adapter = GoogleMeetAdapter("https://meet.google.com/x", use_virtual_display=False)
         self.assertFalse(adapter.is_in_meeting())

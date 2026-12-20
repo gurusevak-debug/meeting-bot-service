@@ -97,6 +97,16 @@ class Meeting(models.Model):
         """True only if a live transcriber bot exists for this meeting."""
         return self.live_bots().filter(role=Bot.Role.TRANSCRIBER).exists()
 
+    def has_admitted_transcriber(self) -> bool:
+        """True only if a live transcriber is actually INSIDE the meeting.
+
+        A transcriber still waiting in the lobby (or turned away there) keeps its heartbeat
+        going, so it is live, but it transcribes nothing. Listeners that are inside use this
+        to take the role from it, so the first bot admitted always transcribes.
+        """
+        return self.live_bots().filter(role=Bot.Role.TRANSCRIBER,
+                                       admitted_at__isnull=False).exists()
+
     def live_speaking_bot(self) -> "Bot | None":
         """The live `can_speak` bot holding this meeting's speaking claim, if any (Req 3)."""
         return self.live_bots().filter(can_speak=True).order_by("created_at", "id").first()
@@ -150,6 +160,7 @@ class Bot(models.Model):
     end_reason = models.CharField(max_length=24, choices=EndReason.choices, blank=True,
                                   default="")
     promoted_at = models.DateTimeField(null=True, blank=True)  # listener -> transcriber
+    admitted_at = models.DateTimeField(null=True, blank=True)  # first seen inside the meeting
     demoted_at = models.DateTimeField(null=True, blank=True)   # transcriber -> listener
 
     def save(self, *args, **kwargs) -> None:

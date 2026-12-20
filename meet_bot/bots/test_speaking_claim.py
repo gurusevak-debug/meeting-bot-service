@@ -45,18 +45,19 @@ class SpeakingClaimTests(TestCase):
         self.assertGreaterEqual(bot.last_heartbeat, before)
         self.assertEqual(bot.meeting.live_speaking_bot(), bot)
 
-    def test_second_speaking_bot_conflicts_and_leaves_existing_unchanged(self) -> None:
+    def test_second_speaking_bot_joins_silent_and_leaves_existing_unchanged(self) -> None:
         first = elect_and_create_bot(URL, "Speaker 1", can_speak=True)
         before = _snapshot(first)
         count = Bot.objects.count()
 
-        with self.assertRaises(SpeakingBotConflict) as ctx:
-            elect_and_create_bot(URL, "Speaker 2", can_speak=True)
+        second = elect_and_create_bot(URL, "Speaker 2", can_speak=True)
 
-        self.assertIn(first.object_id, str(ctx.exception))
-        self.assertEqual(ctx.exception.existing_object_id, first.object_id)
-        self.assertEqual(Bot.objects.count(), count)
+        second.refresh_from_db()
+        self.assertFalse(second.can_speak)
+        self.assertEqual(second.role, Bot.Role.LISTENER)
+        self.assertEqual(Bot.objects.count(), count + 1)
         self.assertEqual(_snapshot(first), before)
+        self.assertEqual(first.meeting.live_speaking_bot(), first)
 
     def test_non_live_speaking_bots_do_not_block(self) -> None:
         stale = timezone.now() - timedelta(seconds=Bot.HEARTBEAT_TIMEOUT_SECONDS + 1)
@@ -111,8 +112,9 @@ class SpeakingRoleTests(TestCase):
 
         speaker = elect_and_create_bot(URL, "Speaker", can_speak=True)
 
+        # A later bot never speaks, even if the first one does not speak either.
         self.assertEqual(speaker.role, Bot.Role.LISTENER)
-        self.assertTrue(speaker.can_speak)
+        self.assertFalse(speaker.can_speak)
 
     def test_role_is_same_for_speaking_and_non_speaking_requests(self) -> None:
         elect_and_create_bot(URL, "Recorder", can_speak=False)
@@ -197,16 +199,15 @@ class ConcurrentSpeakingClaimTests(TransactionTestCase):
         self.assertEqual(errors, [])
         return created, conflicts
 
-    def test_exactly_one_of_n_concurrent_creators_wins(self) -> None:
+    def test_exactly_one_of_n_concurrent_creators_speaks(self) -> None:
         for workers in range(2, 11):
             with self.subTest(workers=workers):
                 url = f"{URL}-race-{workers}"
                 created, conflicts = self._race(url, workers)
 
-                self.assertEqual(len(created), 1)
-                self.assertEqual(len(conflicts), workers - 1)
-                for exc in conflicts:
-                    self.assertEqual(exc.existing_object_id, created[0].object_id)
+                # Nobody is refused; exactly one bot (the first to get the lock) speaks.
+                self.assertEqual(len(created), workers)
+                self.assertEqual(conflicts, [])
                 self.assertEqual(
                     Meeting.objects.filter(meeting_url=url, state=Meeting.State.ACTIVE).count(), 1
                 )

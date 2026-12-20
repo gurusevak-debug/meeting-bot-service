@@ -143,16 +143,15 @@ class OccurrenceOptionTests(LaunchBotTestBase):
 
 @override_settings(**VALID_VOICE)
 class SpeakingConflictTests(LaunchBotTestBase):
-    def test_conflict_raises_with_existing_object_id_and_creates_nothing(self) -> None:
+    def test_speaking_request_joins_silent_when_a_bot_is_live(self) -> None:
         existing = elect_and_create_bot(URL, "First", can_speak=True)
-        bots_before = Bot.objects.count()
-        with self.assertRaises(CommandError) as ctx:
-            _launch("--can-speak")
-        self.assertIn(existing.object_id, str(ctx.exception))
-        self.assertNotIn(SECRET, str(ctx.exception))
-        self.assertEqual(Bot.objects.count(), bots_before)
-        self.adapter_cls.assert_not_called()
-        self.run_mock.assert_not_called()
+        _launch("--can-speak")
+        later = Bot.objects.exclude(pk=existing.pk).get()
+        self.assertFalse(later.can_speak)
+        self.assertEqual(later.role, Bot.Role.LISTENER)
+        existing.refresh_from_db()
+        self.assertTrue(existing.can_speak)
+        self.run_mock.assert_called_once()
 
     def test_non_speaking_bot_joins_despite_live_speaking_bot(self) -> None:
         elect_and_create_bot(URL, "First", can_speak=True)

@@ -335,7 +335,7 @@ class SpeakingBotWiringTests(ControllerWiringBase):
 
     def test_speaking_listener_also_bridges(self):
         elect_and_create_bot(self.URL, "Recorder")                    # the transcriber
-        speaker = self.make_bot(can_speak=True)
+        speaker = _speaking_listener(self.make_bot(can_speak=True))
         self.assertEqual(speaker.role, Bot.Role.LISTENER)
         bot, _ = self.run_bot(bot=speaker, captions=(), in_meeting=[True, True])
 
@@ -486,3 +486,11 @@ class AdapterAudioOutputTests(SimpleTestCase):
         source = inspect.getsource(GoogleMeetAdapter.start)
         self.assertNotIn("STT_PROVIDER", source)
         self.assertNotIn("meeting_audio_", source)
+
+
+def _speaking_listener(bot: Bot) -> Bot:
+    """A later join is always silent, so a speaking listener (a speaker that lost the
+    transcriber role) is made by setting the flag on the row directly."""
+    Bot.objects.filter(pk=bot.pk).update(can_speak=True)
+    bot.refresh_from_db()
+    return bot

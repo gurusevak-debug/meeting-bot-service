@@ -61,6 +61,10 @@ class ControllerCredentialFetchPropertyTests(ControllerWiringBase):
         if listener:
             elect_and_create_bot(url, "Recorder")  # the transcriber; ours becomes a listener
         bot = elect_and_create_bot(url, "Speaker", can_speak=can_speak)
+        if listener and can_speak:
+            # Later joins are silent; make the speaking listener on the row directly.
+            Bot.objects.filter(pk=bot.pk).update(can_speak=True)
+            bot.refresh_from_db()
         self.assertEqual(bot.role, Bot.Role.LISTENER if listener else Bot.Role.TRANSCRIBER)
 
         lobby_violations: list[str] = []

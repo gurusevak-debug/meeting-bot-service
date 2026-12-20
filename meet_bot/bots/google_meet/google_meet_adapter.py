@@ -36,6 +36,10 @@ from bots.google_meet.activity_js import (
 logger = logging.getLogger(__name__)
 
 
+class _HumanInputUnavailable(Exception):
+    """Human-like X11 input cannot be used here (no python-xlib, X display or XTEST)."""
+
+
 @dataclass(frozen=True)
 class ActivitySnapshot:
     """One read of Meet's speaking-tile markers (design §3.1).
@@ -101,19 +105,35 @@ def _call_tick(tick: Callable[[], None] | None) -> None:
 # If joining or captions stop working, THIS is the first place to fix.
 # (Subtask 5.6 shows how to find the correct selector.)
 # ---------------------------------------------------------------------------
-NAME_INPUT_SELECTOR = 'input[aria-label="Your name"]'
+# Meet's guest name box: older UI labels it "Your name"; the 2026-12 "Enter your name to
+# join" dialog only has a placeholder.
+NAME_INPUT_SELECTOR = ('input[aria-label="Your name"], input[aria-label*="your name" i], '
+                       'input[placeholder*="your name" i]')
+# Pre-join camera toggle (shown only while the camera is ON).
+TURN_OFF_CAMERA_SELECTOR = 'button[aria-label*="Turn off camera" i], [role="button"][aria-label*="Turn off camera" i]'
 TURN_ON_CAPTIONS_SELECTOR = 'button[aria-label="Turn on captions"]'
 TURN_OFF_CAPTIONS_SELECTOR = 'button[aria-label="Turn off captions"]'
 # The area where caption text appears. This is the selector MOST likely to need tuning.
 CAPTION_REGION_SELECTOR = 'div[role="region"][aria-label="Captions"]'
 # Visible text on the button that joins the meeting. We try each one.
 JOIN_BUTTON_TEXTS = ("Join now", "Ask to join")
+# The guest option Meet may show before the name box.
+GUEST_BUTTON_TEXTS = ("Continue as guest", "Join as a guest", "Join as guest")
+# Google's refusal screen for a guest it believes is automated.
+BLOCKED_TEXTS = ("You can't join this video call", "You can\u2019t join this video call")
+# How the pre-join screen is operated:
+#   humanized (default): real X11 mouse/keyboard events with human-like paths/timing
+#                        (bots/google_meet/human_input.py); needs python-xlib + Xvfb.
+#   keyboard: Selenium key events only (the previous behaviour).
+UI_MODE_ENV = "MEETBOT_UI_MODE"
 # Meet shows this button ONLY when the mic is currently muted. (May need tuning, like captions.)
 TURN_ON_MIC_SELECTOR = 'button[aria-label*="Turn on microphone"]'
 
 CAPTION_ROW_SELECTOR = ".nMcdL"
 CAPTION_SPEAKER_SELECTOR = ".NWpY1d"
 CAPTION_TEXT_SELECTOR = ".ygicle"
+# What Meet's captions call the browser's own user, i.e. the bot itself.
+SELF_CAPTION_LABELS = frozenset({"you"})
 
 # ---------------------------------------------------------------------------
 # Tolerant variants of the above (2026-10-29). Admission and caption toggling used to
@@ -153,6 +173,18 @@ LOBBY_SELECTORS: tuple[str, ...] = (
     NAME_INPUT_SELECTOR,
     _by_label("Ask to join", "Join now"),
 )
+# Meet's waiting room (2026-12) already shows the in-call toolbar: "Leave call", the mic and
+# camera buttons, "Chat with everyone". So none of IN_MEETING_SELECTORS can tell it from a
+# real call, and a bot still waiting to be admitted looked admitted: it then tried to turn
+# captions on (there is no captions button yet), gave up after 60 s and transcribed with
+# no speaker names. Only the text on the page tells the two apart (seen 2026-12-20).
+WAITING_ROOM_TEXTS: tuple[str, ...] = (
+    "Please wait until a meeting host brings you into the call",
+    "Asking to be let in",
+    "You'll join the call when someone lets you in",
+    "You\u2019ll join the call when someone lets you in",
+    "Waiting for the host",
+)
 # Meet's keyboard shortcut for captions: the fallback when no button can be found.
 CAPTIONS_SHORTCUT = "c"
 
@@ -183,6 +215,17 @@ OVERLAY_CLOSE_SELECTOR = ", ".join((
     'button[aria-label*="Dismiss" i]',
 ))
 
+def _starts_a_line(text: str, wanted: tuple[str, ...]) -> bool:
+    """True when a line of `text` starts with one of `wanted` (case-insensitive).
+
+    Meet's dialog buttons put the icon's ligature name on a line of its own before the
+    label ("closed_caption_off\nTurn on captions", seen 2026-12-20), so the label is not
+    always at the start of the button's text.
+    """
+    lines = [line.strip().lower() for line in text.splitlines()]
+    return any(line.startswith(option.lower()) for line in lines for option in wanted)
+
+
 class GoogleMeetAdapter:
     """
     Drives a real Chrome browser to join a Google Meet as a guest and read captions.
@@ -206,6 +249,7 @@ class GoogleMeetAdapter:
         # Speaking bots: name of an EXISTING PulseAudio sink Chrome must play the meeting
         # into (BotController creates it before start()). None = today's behavior.
         self.output_sink: str | None = None
+        self._human = None
         # (kind, selector) of the last meeting-state decision, so it is logged on change
         # only instead of once per poll.
         self._last_signal: tuple[str, str] | None = None
@@ -231,16 +275,31 @@ class GoogleMeetAdapter:
         # IMPORTANT: no --headless. Google Meet blocks headless Chrome.
         options.page_load_strategy = "eager"   # don't wait for full 'load' event, only DOM-ready
 
+        # Signed-in mode: reuse a Chrome profile in which the bot's Google account is
+        # already logged in (see `manage.py meetbot_login`). Google blocks anonymous
+        # automated guests ("You can't join this video call"); signed-in ones are let
+        # through. One profile can be used by ONE running bot at a time.
+        profile_dir = os.environ.get("MEETBOT_CHROME_PROFILE_DIR", "").strip()
+        if profile_dir:
+            options.add_argument(f"--user-data-dir={os.path.expanduser(profile_dir)}")
+            options.add_argument("--profile-directory=Default")
+            logger.info("Signed-in mode: using Chrome profile %s", profile_dir)
+
         options.add_argument("--no-sandbox")            # needed inside containers
         options.add_argument("--disable-dev-shm-usage") # avoid Chrome crashes in containers
         options.add_argument("--use-fake-ui-for-media-stream")  # auto-accept mic/cam popups
         options.add_argument("--disable-blink-features=AutomationControlled")  # look less like a bot
         options.add_argument("--window-size=1280,720")
+        options.add_argument("--window-position=0,0")  # human_input maps page -> screen
         # The "Chrome is being controlled by automated test software" infobar steals a strip
         # of the window and pushes Meet's toolbar down; drop it so the layout matches what a
         # normal browser shows (and the live view is easier to read).
         options.add_argument("--disable-infobars")
-        options.add_experimental_option("excludeSwitches", ["enable-automation"])
+        # chromedriver also adds --password-store=basic / --use-mock-keychain by default;
+        # with them Chrome cannot decrypt a profile signed in from normal Chrome (system
+        # keyring), so a signed-in-mode bot would start signed OUT. Drop them too.
+        options.add_experimental_option(
+            "excludeSwitches", ["enable-automation", "password-store", "use-mock-keychain"])
         options.add_argument("--disable-notifications")
         # NOTE: deliberately NOT --use-fake-device-for-media-stream. It would silence Meet's
         # "Camera not found" toast (there is no camera in a container), but it also replaces
@@ -261,7 +320,19 @@ class GoogleMeetAdapter:
             options.add_argument("--mute-audio")
 
         # Selenium Manager (built into Selenium 4.6+) downloads the matching chromedriver.
-        self.driver = webdriver.Chrome(options=options)
+        # Software WebGL on the virtual display (Xvfb has no GPU; a browser without
+        # WebGL is unusual).
+        options.add_argument("--use-gl=angle")
+        options.add_argument("--use-angle=swiftshader")
+        options.add_argument("--enable-unsafe-swiftshader")
+        # Optional chromedriver override (env CHROMEDRIVER_PATH); default = Selenium Manager.
+        driver_path = os.environ.get("CHROMEDRIVER_PATH", "").strip()
+        if driver_path:
+            from selenium.webdriver.chrome.service import Service
+            self.driver = webdriver.Chrome(service=Service(executable_path=driver_path),
+                                           options=options)
+        else:
+            self.driver = webdriver.Chrome(options=options)
         self.driver.set_page_load_timeout(30)  # fail fast & clean instead of hanging on a stuck load
         logger.info("Chrome started")
 
@@ -292,20 +363,201 @@ class GoogleMeetAdapter:
             logger.warning("Page load timed out after %ss; continuing since DOM should be ready", 30)
 
 
+        if self._ui_mode() == "humanized":
+            try:
+                # Google sometimes refuses the guest right after "Ask to join" too;
+                # a fresh attempt (reload + the whole pre-join again) usually passes.
+                attempts = int(os.environ.get("MEETBOT_JOIN_ATTEMPTS", "4"))
+                for attempt in range(1, attempts + 1):
+                    if self._join_humanized(timeout):
+                        return
+                    if attempt < attempts:
+                        logger.warning("Join attempt %d/%d refused by Google; retrying",
+                                       attempt, attempts)
+                        time.sleep(3 + 4 * attempt)
+                        try:
+                            self.driver.get(self.meeting_url)
+                        except TimeoutException:
+                            pass
+                logger.warning("Google refused all %d join attempts", attempts)
+                return
+            except _HumanInputUnavailable as exc:
+                logger.warning("Humanized join unavailable (%s); using keyboard mode", exc)
+
         time.sleep(10)
+        # Keyboard only from here on: mouse/JavaScript clicks on Meet's pre-join screen
+        # get the guest refused ("You can't join this video call"); typing the name
+        # and pressing ENTER, like a person, does not.
+        # Meet (2026-12) can show a "Continue as guest" / "Sign in" choice before the
+        # name box. Without it the name box never appears and nobody sees a request.
+        if self._press_enter_on_button(GUEST_BUTTON_TEXTS, 5):
+            logger.info("Pressed ENTER on 'Continue as guest'")
+            time.sleep(3)
         # Type the display name if the guest name box shows up.
         name_box = self._wait_for(NAME_INPUT_SELECTOR, timeout)
         if name_box is not None:
             name_box.clear()
             time.sleep(2)
             name_box.send_keys(self.display_name)
-            time.sleep(2)
+            time.sleep(1)
+            # Camera off with Meet's own shortcut (ctrl+e) while focus is in the name
+            # box, so a laptop's real webcam is not shown on the bot's tile.
+            if self._find(TURN_OFF_CAMERA_SELECTOR) is not None:
+                name_box.send_keys(Keys.CONTROL, "e")
+                time.sleep(1)
+                logger.info("Turned the camera off (ctrl+e) before joining")
+            time.sleep(1)
             name_box.send_keys(Keys.ENTER)
-            logger.info("Typed display name: %s", self.display_name)
+            logger.info("Typed display name and pressed ENTER: %s", self.display_name)
         else:
-            logger.info("No name box found; continuing anyway")
+            logger.info("No name box found (signed in?); pressing ENTER on the join button instead")
+            # Signed in: no name box, so turn the camera off with Meet's shortcut here.
+            if self._find(TURN_OFF_CAMERA_SELECTOR) is not None:
+                try:
+                    self.driver.find_element(By.TAG_NAME, "body").send_keys(Keys.CONTROL, "e")
+                    time.sleep(1)
+                    logger.info("Turned the camera off (ctrl+e) before joining")
+                except Exception as exc:
+                    logger.info("Could not turn the camera off: %s", exc)
+            if self._press_enter_on_button(JOIN_BUTTON_TEXTS, 10):
+                logger.info("Pressed ENTER on a join button")
+            else:
+                logger.info("No join button visible")
+        time.sleep(3)
 
-        logger.info("Clicked a join button")
+    def _ui_mode(self) -> str:
+        mode = os.environ.get(UI_MODE_ENV, "humanized").strip().lower() or "humanized"
+        if mode == "humanized" and not self.use_virtual_display:
+            # Never drive the real desktop's mouse and keyboard.
+            return "keyboard"
+        return mode
+
+    def _join_humanized(self, timeout: int) -> bool:
+        """Operate Meet's pre-join screen like a person: real mouse moves and clicks on
+        the guest button, the name box, the camera button and the join button, and the
+        name typed key by key, all as X11 input on the bot's private virtual screen."""
+        try:
+            from bots.google_meet.human_input import HumanInput
+            human = HumanInput(os.environ.get("DISPLAY"))
+        except Exception as exc:  # python-xlib missing, no X display, no XTEST
+            raise _HumanInputUnavailable(exc) from exc
+        self._human = human
+        try:
+            # A person waits for the page to settle and glances around it.
+            time.sleep(human.rng.uniform(6, 9))
+            human.move_to(int(human.rng.uniform(400, 880)), int(human.rng.uniform(250, 470)))
+            time.sleep(human.rng.uniform(0.8, 2.0))
+            # Google's refusal on page load is often only for that one load: opening
+            # the meeting again usually gives the normal pre-join screen (seen
+            # 2026-12-19: blocked twice, fine on the third load).
+            reloads = int(os.environ.get("MEETBOT_BLOCKED_RELOADS", "8"))
+            for attempt in range(1, reloads + 1):
+                if not self._blocked():
+                    break
+                logger.warning("Google refused the guest on page load; reloading (%d/%d)",
+                               attempt, reloads)
+                time.sleep(human.rng.uniform(1.0, 3.0))
+                try:
+                    self.driver.get(self.meeting_url)
+                except TimeoutException:
+                    pass
+                time.sleep(human.rng.uniform(3.0, 5.0))
+            if self._blocked():
+                logger.warning("Google still refuses the guest after %d reloads", reloads)
+                return False
+
+            guest = self._find_button_containing(GUEST_BUTTON_TEXTS, 5)
+            if guest is not None and self._human_click(guest):
+                logger.info("Clicked 'Continue as guest' (human input)")
+                time.sleep(human.rng.uniform(2.5, 4.0))
+
+            name_box = self._wait_for(NAME_INPUT_SELECTOR, timeout)
+            if name_box is not None:
+                self._human_click(name_box)
+                time.sleep(human.rng.uniform(0.4, 0.9))
+                human.type_text(self.display_name)
+                logger.info("Typed display name (human input): %s", self.display_name)
+                time.sleep(human.rng.uniform(0.6, 1.4))
+            else:
+                logger.info("No name box found (signed in?)")
+
+            camera = self._find(TURN_OFF_CAMERA_SELECTOR)
+            if camera is not None and self._human_click(camera):
+                logger.info("Turned the camera off (human click) before joining")
+                time.sleep(human.rng.uniform(0.8, 1.6))
+
+            join_button = self._find_enabled_join_button(10)
+            if join_button is not None and self._human_click(join_button):
+                logger.info("Clicked the join button (human input)")
+            elif name_box is not None:
+                logger.info("No clickable join button; pressing Enter in the name box")
+                human.press("Return")
+            else:
+                logger.info("No join button visible")
+            time.sleep(3)
+            if self._blocked():
+                logger.warning("Google refused the guest after the join request")
+                return False
+            return True
+        finally:
+            human.close()
+            self._human = None
+
+    def _human_click(self, element) -> bool:
+        """Move the real (virtual-screen) mouse to `element` and click it."""
+        from bots.google_meet.human_input import ELEMENT_SCREEN_BOX_JS, pick_point_in_box
+        try:
+            box = self.driver.execute_script(ELEMENT_SCREEN_BOX_JS, element)
+            if not box or not box.get("inView"):
+                self.driver.execute_script(
+                    "arguments[0].scrollIntoView({block: 'center'});", element)
+                time.sleep(0.5)
+                box = self.driver.execute_script(ELEMENT_SCREEN_BOX_JS, element)
+            if not box or box["width"] <= 0 or box["height"] <= 0:
+                return False
+            x, y = pick_point_in_box(box, self._human.rng)
+            self._human.move_and_click(x, y)
+            return True
+        except Exception as exc:
+            logger.info("Human click failed: %s", exc)
+            return False
+
+    def _find_button_containing(self, texts, timeout: int):
+        wanted = tuple(t.lower() for t in texts)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for button in self.driver.find_elements(By.CSS_SELECTOR, 'button, [role="button"]'):
+                try:
+                    if button.is_displayed() and any(
+                            w in (button.text or "").strip().lower() for w in wanted):
+                        return button
+                except Exception:
+                    continue  # stale node
+            time.sleep(1)
+        return None
+
+    def _find_enabled_join_button(self, timeout: int):
+        """The 'Ask to join' / 'Join now' button once it is enabled (it stays disabled
+        until a name is entered)."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            button = self._find_button_containing(JOIN_BUTTON_TEXTS, 1)
+            try:
+                if button is not None and button.is_enabled() and \
+                        button.get_attribute("aria-disabled") != "true" and \
+                        button.get_attribute("disabled") is None:
+                    return button
+            except Exception:
+                pass
+            time.sleep(0.5)
+        return None
+
+    def _blocked(self) -> bool:
+        try:
+            text = self.driver.find_element(By.TAG_NAME, "body").text or ""
+        except Exception:
+            return False
+        return any(b.lower() in text.lower() for b in BLOCKED_TEXTS)
 
     # ---- captions --------------------------------------------------------
     def enable_captions(self, timeout: int = 60, poll_seconds: float = 1.0,
@@ -415,8 +667,7 @@ class GoogleMeetAdapter:
                 text = (button.text or "").strip()
             except Exception:
                 continue
-            if not text or not any(text.lower().startswith(option.lower())
-                                   for option in wanted):
+            if not text or not _starts_a_line(text, wanted):
                 continue
             if self._safe_click(button, f"dialog item {text!r}"):
                 logger.info("Clicked %r in the captions dialog", text)
@@ -424,8 +675,7 @@ class GoogleMeetAdapter:
         return False
 
     def _dialog_has_text(self, wanted: tuple[str, ...]) -> bool:
-        texts = [text.lower() for text in self._dialog_button_texts()]
-        return any(text.startswith(option.lower()) for text in texts for option in wanted)
+        return any(_starts_a_line(text, wanted) for text in self._dialog_button_texts())
 
     def _close_dialog(self) -> None:
         """Press Escape so the dialog stops covering the caption area. Never raises."""
@@ -517,13 +767,27 @@ class GoogleMeetAdapter:
         # any earlier row with that name already finished before this new one appeared.
         # Keep only the most recent row per speaker (last write wins).
 
+        #
+        # Two more things Meet does (seen 2026-12-20):
+        # - A speaker's follow-on row carries no name; the name is only on the first row of
+        #   their run. Such a row belongs to the nearest named row above it, not to
+        #   "unknown".
+        # - The bot's own speech is captioned as "You", never under its display name.
+
         by_speaker: dict[str, dict] = {}
+        last_name: str | None = None
 
         for row in row_elements:
+            speaker_name = self._first_text(row, CAPTION_SPEAKER_SELECTOR) or None
+            if speaker_name:
+                last_name = speaker_name
+            else:
+                speaker_name = last_name
             text = self._first_text(row, CAPTION_TEXT_SELECTOR)
             if not text:
                 continue
-            speaker_name = self._first_text(row, CAPTION_SPEAKER_SELECTOR) or None
+            if speaker_name and speaker_name.strip().casefold() in SELF_CAPTION_LABELS:
+                speaker_name = self.display_name
             speaker_id = speaker_name or "unknown"
             by_speaker[speaker_id] = {
                 "speaker_id": speaker_id,
@@ -659,9 +923,24 @@ class GoogleMeetAdapter:
         if lobby is not None:
             self._log_signal("lobby", lobby)
             return False
+        waiting = self._waiting_room_text()
+        if waiting is not None:
+            self._log_signal("waiting_room", waiting)
+            return False
         marker = self._find_any(IN_MEETING_SELECTORS)
         self._log_signal("in_meeting" if marker else "nothing", marker or "-")
         return marker is not None
+
+    def _waiting_room_text(self) -> str | None:
+        """The waiting-room message on the page, or None (also None if the page is unreadable)."""
+        try:
+            text = (self.driver.find_element(By.TAG_NAME, "body").text or "").lower()
+        except Exception:
+            return None
+        for phrase in WAITING_ROOM_TEXTS:
+            if phrase.lower() in text:
+                return phrase
+        return None
 
     def _find_any(self, selectors) -> str | None:
         """The first selector of `selectors` that matches something, or None."""
@@ -935,6 +1214,42 @@ class GoogleMeetAdapter:
             logger.debug("Caption text lookup failed (likely a stale/removed DOM node): %s", exc)
             return ""
 
+
+    def _press_enter_on_button(self, texts, timeout: int) -> bool:
+        """Find a visible button whose text CONTAINS one of `texts` and press ENTER on
+        it (a keyboard event, not a mouse/JavaScript click)."""
+        wanted = tuple(t.lower() for t in texts)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for button in self.driver.find_elements(By.CSS_SELECTOR, 'button, [role="button"]'):
+                try:
+                    label = (button.text or "").strip()
+                    if button.is_displayed() and any(w in label.lower() for w in wanted):
+                        button.send_keys(Keys.ENTER)
+                        return True
+                except Exception:
+                    continue  # stale node or not focusable; try the next one
+            time.sleep(1)
+        return False
+
+    def _click_button_containing(self, texts, timeout: int) -> bool:
+        """Like _click_button_with_text, but matches when the button's visible text
+        CONTAINS one of `texts` (case-insensitive), so icon ligatures such as
+        "arrow_forward" next to the label do not stop the match."""
+        wanted = tuple(t.lower() for t in texts)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for button in self.driver.find_elements(By.CSS_SELECTOR, 'button, [role="button"]'):
+                try:
+                    label = (button.text or "").strip()
+                    shown = button.is_displayed()
+                except Exception:
+                    continue  # stale node
+                if shown and any(w in label.lower() for w in wanted):
+                    if self._safe_click(button, f"button {label!r}"):
+                        return True
+            time.sleep(1)
+        return False
 
     def _click_button_with_text(self, texts, timeout: int) -> bool:
         """Keep looking for a <button> whose visible text is one of `texts`, then click it."""

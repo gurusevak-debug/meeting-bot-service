@@ -175,8 +175,8 @@ class JoinMeetingTests(TestCase):
         self.assertEqual(Bot.objects.count(), 1)
 
     # ---- speaking claim (Req 2.8, livekit-only-voice Req 3) -------------------------
-    def test_speaking_conflict_rolls_back_a_create(self):
-        """A conflict found after the occurrence was created must undo the create."""
+    def test_a_racing_speaker_makes_the_new_bot_silent(self):
+        """A bot that became live after the occurrence was created still wins the voice."""
         real_create = occurrences.create
         holder: dict = {}
 
@@ -187,33 +187,25 @@ class JoinMeetingTests(TestCase):
                                                last_heartbeat=timezone.now())
             return meeting
 
-        with mock.patch.object(occurrences, "create", side_effect=create_with_racing_speaker), \
-                self.assertRaises(SpeakingBotConflict) as ctx:
-            join(can_speak=True)
-        self.assertEqual(ctx.exception.existing_object_id, holder["bot"].object_id)
-        self.assertEqual((Meeting.objects.count(), Bot.objects.count()), (0, 0))
+        with mock.patch.object(occurrences, "create", side_effect=create_with_racing_speaker):
+            result = join(can_speak=True)
+        self.assertFalse(result.bot.can_speak)
+        self.assertEqual(result.bot.role, Bot.Role.LISTENER)
+        self.assertTrue(any(w.startswith("speaking_off:") for w in result.warnings))
+        holder["bot"].refresh_from_db()
+        self.assertTrue(holder["bot"].can_speak)
 
-    def test_speaking_conflict_rolls_back_a_stale_end(self):
-        old = join(can_speak=True).meeting
-        Bot.objects.filter(meeting=old).update(last_heartbeat=ago(400))
-        racing = {}
-
-        def create_with_racing_speaker(*args, **kwargs):
-            meeting = Meeting.objects.create(
-                meeting_url=URL, meeting_key=KEY, occurrence_date=timezone.now().date(),
-                occurrence_index=99)
-            racing["bot"] = Bot.objects.create(meeting=meeting, role=Bot.Role.TRANSCRIBER,
-                                               state=Bot.State.JOINED, can_speak=True,
-                                               last_heartbeat=timezone.now())
-            return meeting
-
-        with mock.patch.object(occurrences, "create", side_effect=create_with_racing_speaker), \
-                self.assertRaises(SpeakingBotConflict):
-            join(can_speak=True)
-        old.refresh_from_db()
-        self.assertEqual(old.state, Meeting.State.ACTIVE)
-        self.assertEqual(old.bots.get().end_reason, "")
-        self.assertEqual(Meeting.objects.count(), 1)
+    def test_later_bot_joins_silent_whatever_it_asks_for(self):
+        first = join(can_speak=True).bot
+        for can_speak in (True, False):
+            with self.subTest(can_speak=can_speak):
+                later = join(can_speak=can_speak)
+                self.assertFalse(later.bot.can_speak)
+                self.assertEqual(later.bot.role, Bot.Role.LISTENER)
+                self.assertEqual(any(w.startswith("speaking_off:") for w in later.warnings),
+                                 can_speak)
+        first.refresh_from_db()
+        self.assertTrue(first.can_speak)
 
 # ---- webhook callback URLs in tests (task 7.4) -----------------------------------------
 # A join with a callback_url now needs WEBHOOK_SIGNING_SECRET and a host that resolves to a

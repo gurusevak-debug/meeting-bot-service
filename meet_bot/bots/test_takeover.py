@@ -185,7 +185,7 @@ class IdleListenerTests(TakeoverTestBase):
     """Req 2.2 (and design §2.1): a listener with a live transcriber stays idle."""
 
     def test_listener_records_nothing_and_reads_no_captions(self):
-        elect_and_create_bot(URL, "Transcriber")        # live for the whole (fast) test
+        admitted(elect_and_create_bot(URL, "Transcriber"))   # live for the whole test
         listener = elect_and_create_bot(URL, "Listener")
         adapter = self.adapter_for(listener, leave_after=3 * TAKEOVER_SECONDS)
 
@@ -201,7 +201,7 @@ class IdleListenerTests(TakeoverTestBase):
         self.assertFalse(listener.meeting.utterances.exists())
 
     def test_listener_gets_a_capture_sink_before_chrome(self):
-        elect_and_create_bot(URL, "Transcriber")
+        admitted(elect_and_create_bot(URL, "Transcriber"))
         listener = elect_and_create_bot(URL, "Listener")
         adapter = self.adapter_for(listener, leave_after=5)
 
@@ -217,9 +217,10 @@ class ClaimTranscriberTests(TakeoverTestBase):
 
     def setUp(self):
         super().setUp()
-        self.old = elect_and_create_bot(URL, "Old transcriber")
-        self.first = elect_and_create_bot(URL, "Listener 1")
-        self.second = elect_and_create_bot(URL, "Listener 2")
+        self.old = admitted(elect_and_create_bot(URL, "Old transcriber"))
+        # Listeners only ever claim from inside the meeting, so they are admitted too.
+        self.first = admitted(elect_and_create_bot(URL, "Listener 1"))
+        self.second = admitted(elect_and_create_bot(URL, "Listener 2"))
 
     def test_no_claim_while_a_live_transcriber_exists(self):
         self.assertFalse(claim_transcriber(self.first))
@@ -276,7 +277,9 @@ class ClaimTranscriberTests(TakeoverTestBase):
         self.assertEqual(Bot.objects.get(pk=self.first.pk).role, Bot.Role.LISTENER)
 
     def test_speaking_claim_is_unchanged_by_a_takeover(self):
-        speaker = elect_and_create_bot(URL, "Speaker", can_speak=True)   # a listener
+        # A speaking listener (later joins are silent, so set the flag on the row directly).
+        speaker = elect_and_create_bot(URL, "Speaker")
+        Bot.objects.filter(pk=speaker.pk).update(can_speak=True)
         self.assertEqual(speaker.role, Bot.Role.LISTENER)
         make_stale(self.old)
 
@@ -287,8 +290,8 @@ class ClaimTranscriberTests(TakeoverTestBase):
                          {self.old.pk: False, self.first.pk: False, self.second.pk: False,
                           speaker.pk: True})
         self.assertEqual(meeting.live_speaking_bot().pk, speaker.pk)
-        with self.assertRaises(SpeakingBotConflict):
-            elect_and_create_bot(URL, "Second speaker", can_speak=True)
+        later = elect_and_create_bot(URL, "Second speaker", can_speak=True)
+        self.assertFalse(later.can_speak)
 
 
 class ListenerTakeoverTests(TakeoverTestBase):
@@ -296,13 +299,22 @@ class ListenerTakeoverTests(TakeoverTestBase):
 
     def setUp(self):
         super().setUp()
-        self.old = elect_and_create_bot(URL, "Old transcriber")
+        self.old = admitted(elect_and_create_bot(URL, "Old transcriber"))
         self.listener = elect_and_create_bot(URL, "Listener")
-        make_stale(self.old)          # the transcriber's process died before the listener ran
 
     def run_listener(self):
+        # The transcriber is alive and inside when the listener is admitted (so the listener
+        # stays a listener), then its process dies on the listener's next poll.
+        polls = []
+
+        def transcriber_dies_after_admission(adapter, in_meeting):
+            polls.append(in_meeting)
+            if len(polls) == 2:
+                make_stale(self.old)
+
         adapter = self.adapter_for(self.listener, leave_after=TAKEOVER_SECONDS + 60,
-                                   caption_script=["Hello", "Hello everyone"])
+                                   caption_script=["Hello", "Hello everyone"],
+                                   on_poll=transcriber_dies_after_admission)
         return self.run_controller(self.listener, adapter), adapter
 
     def test_listener_claims_after_the_takeover_time(self):
@@ -343,6 +355,69 @@ class ListenerTakeoverTests(TakeoverTestBase):
         # Captions are saved by the new transcriber, exactly as before.
         self.assertEqual(list(bot.meeting.utterances.values_list("text", flat=True)),
                          ["Hello everyone"])
+
+
+class FirstAdmittedTranscribesTests(TakeoverTestBase):
+    """The first bot INSIDE the meeting transcribes, speaking or not.
+
+    The first bot to ask is made the transcriber, but the host may keep it in the lobby (or
+    never let it in) while admitting a later bot. That later bot must transcribe at once,
+    and the first one, if admitted later, must only listen: exactly one transcriber.
+    """
+
+    def test_listener_admitted_while_the_transcriber_waits_claims_at_once(self):
+        waiting = elect_and_create_bot(URL, "Speaker", can_speak=True)   # still in the lobby
+        listener = elect_and_create_bot(URL, "Listener")
+        self.assertEqual(listener.role, Bot.Role.LISTENER)
+        adapter = self.adapter_for(listener, leave_after=10,
+                                   caption_script=["Hello", "Hello everyone"])
+
+        listener = self.run_controller(listener, adapter)
+
+        self.assertEqual(listener.role, Bot.Role.TRANSCRIBER)
+        self.assertIsNotNone(listener.promoted_at)
+        self.assertIsNotNone(listener.admitted_at)
+        self.assertEqual(len(adapter.enable_calls), 1)
+        self.assertEqual(adapter.enable_calls[0][0], adapter.admitted_at)   # no 60 s wait
+        self.assertEqual(len(self.recorders), 1)
+        self.assertEqual(list(listener.meeting.utterances.values_list("text", flat=True)),
+                         ["Hello everyone"])
+        waiting.refresh_from_db()
+        self.assertEqual(waiting.role, Bot.Role.LISTENER)
+        self.assertIsNotNone(waiting.demoted_at)
+        self.assertTrue(waiting.can_speak)          # the speaking flag is untouched
+
+    def test_transcriber_admitted_after_losing_the_role_only_listens(self):
+        late = elect_and_create_bot(URL, "Late")
+        inside = admitted(elect_and_create_bot(URL, "Inside"))
+        self.assertTrue(claim_transcriber(inside))
+        adapter = self.adapter_for(late, leave_after=5)
+
+        late = self.run_controller(late, adapter)
+
+        self.assertEqual(late.role, Bot.Role.LISTENER)
+        self.assertIsNotNone(late.admitted_at)
+        self.assertEqual(adapter.enable_calls, [])
+        self.assertEqual(self.recorders, [])
+        self.assertEqual(Bot.objects.get(pk=inside.pk).role, Bot.Role.TRANSCRIBER)
+
+    def test_admitted_transcriber_keeps_the_role(self):
+        bot = elect_and_create_bot(URL, "Only")
+        adapter = self.adapter_for(bot, leave_after=5)
+
+        bot = self.run_controller(bot, adapter)
+
+        self.assertEqual(bot.role, Bot.Role.TRANSCRIBER)
+        self.assertIsNone(bot.promoted_at)
+        self.assertIsNotNone(bot.admitted_at)
+        self.assertEqual(len(adapter.enable_calls), 1)
+
+    def test_a_waiting_transcriber_does_not_block_a_claim(self):
+        elect_and_create_bot(URL, "Waiting")
+        listener = elect_and_create_bot(URL, "Listener")
+        self.assertTrue(listener.meeting.has_active_transcriber())
+        self.assertFalse(listener.meeting.has_admitted_transcriber())
+        self.assertTrue(claim_transcriber(listener))
 
 
 class DemotionTests(TakeoverTestBase):
@@ -425,3 +500,11 @@ class DemotionTests(TakeoverTestBase):
         self.assertEqual((recording.state, recording.duration_ms),
                          (Recording.State.COMPLETED, 777))      # the recovery's values stay
         self.assertTrue(self.activity_of(bot, "stop"), "the resumed transcriber never demoted")
+
+
+def admitted(bot: Bot) -> Bot:
+    """Mark a bot as inside the meeting: only an admitted transcriber keeps listeners idle."""
+    from django.utils import timezone
+    Bot.objects.filter(pk=bot.pk).update(admitted_at=timezone.now())
+    bot.refresh_from_db()
+    return bot

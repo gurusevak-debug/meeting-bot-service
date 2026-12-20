@@ -173,7 +173,10 @@ class ActivityTracker:
         for row in rows or ():
             text = (row.get("text") or "").strip()
             name_seen = (row.get("speaker_name") or row.get("speaker_id") or "").strip()
-            if not text or not name_seen or fold(name_seen) == self._bot_name:
+            # The bot's own captions are kept: they are how its speech gets its name in the
+            # transcript (the adapter renames Meet's "You" to the bot's display name). It
+            # still never gets a presence row (_open_presence skips it).
+            if not text or not name_seen:
                 continue
             key = str(row.get("speaker_id") or name_seen)
             present.add(key)
@@ -187,6 +190,11 @@ class ActivityTracker:
     def _observe_caption_row(self, key: str, name_seen: str, text: str,
                              at_ms: int) -> list[Update]:
         block = self._blocks.get(key)
+        if block is not None and block.ended and text == block.text:
+            # Meet leaves a finished row on screen. The same text is not new speech; starting
+            # a block for it made zero-length blocks every few seconds, which the transcript
+            # then snapped onto whoever was really talking (seen 2026-12-20).
+            return []
         if block is None or block.ended:
             return self._start_block(key, name_seen, text, at_ms)
         block.name_seen = name_seen

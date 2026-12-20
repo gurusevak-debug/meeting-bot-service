@@ -209,7 +209,7 @@ class RecordMixControllerTests(TempRecordingsDirMixin, PulseLedgerMixin, TestCas
 
     def test_promoted_speaking_listener_records_the_mix(self):
         elect_and_create_bot(self.URL, "Transcriber")
-        speaker = elect_and_create_bot(self.URL, "Speaker", can_speak=True)
+        speaker = _speaking_listener(elect_and_create_bot(self.URL, "Speaker"))
         self.assertEqual(speaker.role, Bot.Role.LISTENER)
         controller, adapter = self.controller(speaker)
         controller._start_virtual_mic()
@@ -259,3 +259,10 @@ class RecordMixControllerTests(TempRecordingsDirMixin, PulseLedgerMixin, TestCas
         self.assertEqual(Meeting.objects.get(pk=bot.meeting_id).flags,
                          {"merged_on_migration": True, "recording_skipped": "low_disk"})
 
+
+def _speaking_listener(bot: Bot) -> Bot:
+    """A later join is always silent, so a speaking listener (a speaker that lost the
+    transcriber role) is made by setting the flag on the row directly."""
+    Bot.objects.filter(pk=bot.pk).update(can_speak=True)
+    bot.refresh_from_db()
+    return bot

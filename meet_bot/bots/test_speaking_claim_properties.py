@@ -2,7 +2,8 @@
 
 Seeded generated sequences of create / end / heartbeat-expiry operations on one meeting URL run
 against the real ORM. A small oracle tracks which bots should be live; `elect_and_create_bot`
-must conflict exactly when the oracle holds a live speaking bot. Uses stdlib `random` with fixed
+never conflicts, and a bot may speak only if it asked to and no other bot was live when it
+joined. Uses stdlib `random` with fixed
 seeds (no hypothesis), so a failing case is reproducible from its seed.
 """
 
@@ -71,28 +72,24 @@ class SpeakingClaimPropertyTests(TestCase):
 
     def _check_create(self, url: str, can_speak: bool, live: dict[int, bool],
                       seed: int, log: list[str]) -> None:
-        holder = next((pk for pk, speaks in live.items() if speaks), None)
-        expect_conflict = can_speak and holder is not None
+        # Only the first live bot may speak; later bots join silent and are never refused.
+        expect_speaks = can_speak and not live
         count_before = Bot.objects.count()
-        holder_before = _snapshot(holder) if holder is not None else None
+        before = {pk: _snapshot(pk) for pk in live}
         ctx = f"seed={seed} ops={log}"
 
         try:
             bot = elect_and_create_bot(url, "Bot", can_speak=can_speak)
-        except SpeakingBotConflict as exc:
-            self.assertTrue(expect_conflict, f"unexpected conflict; {ctx}")
-            self.assertEqual(exc.existing_object_id, Bot.objects.get(pk=holder).object_id, ctx)
-            self.assertIn(exc.existing_object_id, str(exc), ctx)
-            self.assertEqual(Bot.objects.count(), count_before, f"conflict created a row; {ctx}")
-            self.assertEqual(_snapshot(holder), holder_before, f"holder changed; {ctx}")
-            return
+        except SpeakingBotConflict:
+            self.fail(f"a join was refused; {ctx}")
 
-        self.assertFalse(expect_conflict, f"expected conflict with bot {holder}; {ctx}")
         self.assertEqual(Bot.objects.count(), count_before + 1, ctx)
         bot.refresh_from_db()
-        self.assertEqual(bot.can_speak, can_speak, ctx)
+        self.assertEqual(bot.can_speak, expect_speaks, ctx)
         self.assertIsNotNone(bot.last_heartbeat, ctx)
-        live[bot.pk] = can_speak
+        self.assertEqual({pk: _snapshot(pk) for pk in live}, before,
+                         f"an existing bot changed; {ctx}")
+        live[bot.pk] = expect_speaks
 
     def _check_invariant(self, url: str, live: dict[int, bool], seed: int,
                          log: list[str]) -> None:

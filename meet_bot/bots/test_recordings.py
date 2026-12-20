@@ -241,7 +241,7 @@ class RecordingWiringTests(TempRecordingsDirMixin, ControllerWiringBase):
         self.mocks["RecordMix"].assert_not_called()
 
     def test_listener_records_nothing(self):
-        elect_and_create_bot(self.URL, "Transcriber")
+        admitted(elect_and_create_bot(self.URL, "Transcriber"))
         listener = self.make_bot(can_speak=False, name="Listener")
         self.assertEqual(listener.role, Bot.Role.LISTENER)
         _, adapter = self.run_bot(bot=listener, captions=(), in_meeting=[True, True])
@@ -379,3 +379,11 @@ class RecordingApiTests(TempRecordingsDirMixin, TestCase):
         recording.bot.delete()
         response = self.client.get(f"/api/recordings/{recording.object_id}/")
         self.assertEqual(response.json()["bot"], None)
+
+
+def admitted(bot: Bot) -> Bot:
+    """Mark a bot as inside the meeting: only an admitted transcriber keeps listeners idle."""
+    from django.utils import timezone
+    Bot.objects.filter(pk=bot.pk).update(admitted_at=timezone.now())
+    bot.refresh_from_db()
+    return bot

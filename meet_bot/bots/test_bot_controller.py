@@ -169,7 +169,7 @@ class BotControllerTests(TestCase):
         self.assertEqual(bot.meeting.state, Meeting.State.ENDED)
 
     def test_listener_does_not_record_and_keeps_meeting_active(self):
-        elect_and_create_bot("https://meet.google.com/xyz", "Recorder")   # the transcriber
+        admitted(elect_and_create_bot("https://meet.google.com/xyz", "Recorder"))  # transcriber
         listener = elect_and_create_bot("https://meet.google.com/xyz", "Listener")
         fake = FakeAdapter(in_meeting_polls=1)
         controller = BotController(
@@ -319,7 +319,7 @@ class BotExitHandlingTests(TestCase):
     def _run(self, adapter, *, url="https://meet.google.com/aaa-bbbb-ccc", listener=False,
              max_seconds=30):
         if listener:
-            elect_and_create_bot(url, "Transcriber")
+            admitted(elect_and_create_bot(url, "Transcriber"))
         bot = elect_and_create_bot(url, "Exit Bot")
         controller = BotController(bot.id, adapter_factory=lambda: adapter, poll_seconds=1.0,
                                    max_seconds=max_seconds, enable_media=False)
@@ -515,7 +515,7 @@ class LeaveWhenAloneTests(TestCase):
 
     def _run(self, adapter, *, listener=False, max_seconds=3000, url=URL):
         if listener:
-            elect_and_create_bot(url, "Transcriber")
+            admitted(elect_and_create_bot(url, "Transcriber"))
         bot = elect_and_create_bot(url, "Exit Bot")
         BotController(bot.id, adapter_factory=lambda: adapter, poll_seconds=1.0,
                       max_seconds=max_seconds, enable_media=False).run()
@@ -605,3 +605,11 @@ class LeaveWhenAloneTests(TestCase):
                 for gap in gaps:
                     self.assertGreaterEqual(gap, period)
                     self.assertLess(gap, period + 2)
+
+
+def admitted(bot: Bot) -> Bot:
+    """Mark a bot as inside the meeting: only an admitted transcriber keeps listeners idle."""
+    from django.utils import timezone
+    Bot.objects.filter(pk=bot.pk).update(admitted_at=timezone.now())
+    bot.refresh_from_db()
+    return bot

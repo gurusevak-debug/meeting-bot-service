@@ -102,7 +102,7 @@ class ActivityWiringTests(TransactionTestCase):
                             for row in rows))
 
     def test_a_listener_captures_nothing(self):
-        join_meeting(JoinRequest(meeting_url=URL, name="First"))        # the transcriber
+        admitted(join_meeting(JoinRequest(meeting_url=URL, name="First")).bot)  # transcriber
         listener = join_meeting(JoinRequest(meeting_url=URL, name="Second")).bot
         self.assertEqual(listener.role, Bot.Role.LISTENER)
         adapter = ActivityAdapter(in_meeting_polls=2)
@@ -227,3 +227,11 @@ class ReadActivityTests(TestCase):
     def test_an_unexpected_result_gives_no_snapshot(self):
         self.assertIsNone(self.adapter_with("nope").read_activity())
         self.assertIsNone(self.adapter_with(None).read_activity())
+
+
+def admitted(bot: Bot) -> Bot:
+    """Mark a bot as inside the meeting: only an admitted transcriber keeps listeners idle."""
+    from django.utils import timezone
+    Bot.objects.filter(pk=bot.pk).update(admitted_at=timezone.now())
+    bot.refresh_from_db()
+    return bot

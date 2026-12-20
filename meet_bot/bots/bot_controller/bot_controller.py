@@ -71,6 +71,10 @@ TAKEOVER_CHECK_SECONDS = 5.0
 LOBBY_REPORT_SECONDS = 30.0
 # enable_captions timeout at promotion (shorter than at first admission, design §2.3).
 PROMOTE_CAPTIONS_TIMEOUT_SECONDS = 30
+# A transcriber whose captions did not come on keeps trying this often, each try this long,
+# so one slow or missed attempt does not cost the whole meeting its speaker names.
+CAPTIONS_RETRY_SECONDS = 30.0
+CAPTIONS_RETRY_TIMEOUT_SECONDS = 10
 # Recording.timing_version for recordings whose started_at is taken right before the
 # recorder starts (Req 4.1).
 RECORDING_TIMING_VERSION = 2
@@ -87,15 +91,16 @@ def _existing_ancestor(path: Path) -> Path:
 def claim_transcriber(bot: Bot) -> bool:
     """Try to make `bot` (a listener) the occurrence's transcriber; True if it won.
 
-    Runs under the Meeting_Key lock and re-checks for a live transcriber inside it, so of
-    several listeners claiming at once exactly one wins (Req 2.4, 2.5). Old (stalled or dead)
+    Runs under the Meeting_Key lock and re-checks for a live, admitted transcriber inside
+    it, so of several listeners claiming at once exactly one wins (Req 2.4, 2.5). A
+    transcriber that is live but still outside the meeting does not block the claim. Old (stalled or dead)
     transcribers lose the role here, so a resumed one demotes itself (Req 2.7). The speaking
     claim (`can_speak`) is not touched (Req 2.8).
     """
     with transaction.atomic():
         lock_meeting_key(bot.meeting.meeting_key)
         meeting = Meeting.objects.get(pk=bot.meeting_id)
-        if meeting.state != Meeting.State.ACTIVE or meeting.has_active_transcriber():
+        if meeting.state != Meeting.State.ACTIVE or meeting.has_admitted_transcriber():
             return False
         now = timezone.now()
         won = Bot.objects.filter(pk=bot.pk, role=Bot.Role.LISTENER).update(
@@ -118,7 +123,7 @@ def elect_and_create_bot(meeting_url: str, name: str = "Meet Bot",
     """Thin wrapper over the Join_Service, kept for existing callers and tests.
 
     The first live bot of the occurrence becomes the TRANSCRIBER, later ones LISTENERs,
-    regardless of can_speak; a second live speaking bot raises SpeakingBotConflict.
+    regardless of can_speak; only the first live bot may speak, later ones join silent.
     """
     return join_meeting(JoinRequest(meeting_url=meeting_url, name=name,
                                     can_speak=can_speak)).bot
@@ -169,6 +174,7 @@ class BotController:
         self._last_heartbeat_at = float("-inf")
         # Meeting loop state (design §2.3, §2.4); all times are module time.time().
         self._captions_on = False
+        self._next_captions_try = float("-inf")
         self._next_role_check = float("-inf")
         self._next_takeover_check = float("-inf")
         self._no_transcriber_since: float | None = None
@@ -320,6 +326,7 @@ class BotController:
     def _on_admitted(self, adapter: GoogleMeetAdapter) -> None:
         """Runs once, the first time is_in_meeting() is True (shared by both roles)."""
         logger.info("Bot %s was admitted to the meeting", self.bot.object_id)
+        self._settle_role_on_admission()
         self._dismiss_overlays(adapter)
         self._mark_occurrence_started()
         self._debug_screenshot(adapter, "in_meeting")
@@ -329,6 +336,34 @@ class BotController:
             # Meet captions the agent's voice under the bot's name; flag it as a bot.
             flag_bot_participant(self.meeting, self.bot.name)   # Req 2.7, 2.8
             self._start_livekit_bridge()     # exactly once (Req 6.1); never raises
+
+    def _settle_role_on_admission(self) -> None:
+        """Record the admission, then make sure the meeting has exactly one transcriber.
+
+        The Join_Service makes the first bot to ASK the transcriber, but the host may admit
+        a later bot first, or never admit the first one. So on admission: a transcriber that
+        lost the role while it waited in the lobby becomes a listener, and a listener that
+        finds no admitted transcriber claims the role at once. Either way the first bot
+        inside the meeting transcribes, whether or not it can speak. Never raises: on a
+        database error the bot keeps its role and the takeover check repairs it later.
+        """
+        try:
+            close_old_connections()
+            now = timezone.now()
+            Bot.objects.filter(pk=self.bot.pk).update(admitted_at=now, updated_at=now)
+            self.bot.admitted_at = now
+            if self._db_role() == Bot.Role.LISTENER:
+                if self.bot.role == Bot.Role.TRANSCRIBER:
+                    logger.warning("Bot %s: another bot got into the meeting first and "
+                                   "transcribes; this bot listens", self.bot.object_id)
+                self.bot.role = Bot.Role.LISTENER
+                if claim_transcriber(self.bot):
+                    logger.info("Bot %s: first bot inside the meeting; it transcribes",
+                                self.bot.object_id)
+                    self.bot.role = Bot.Role.TRANSCRIBER
+        except Exception:
+            logger.exception("Bot %s: could not settle its role on admission",
+                             self.bot.object_id)
 
     def _dismiss_overlays(self, adapter: GoogleMeetAdapter) -> None:
         """Close Meet's join-time toasts (e.g. "Camera not found"). Never raises.
@@ -392,8 +427,9 @@ class BotController:
             kwargs["timeout"] = timeout
         if adapter.enable_captions(**kwargs):
             return True
-        logger.error("Bot %s: captions could not be enabled; no transcript will be saved",
-                     self.bot.object_id)
+        logger.error("Bot %s: captions could not be enabled; retrying every %ss",
+                     self.bot.object_id, int(CAPTIONS_RETRY_SECONDS))
+        self._next_captions_try = time.time() + CAPTIONS_RETRY_SECONDS
         # Same evidence as a stuck lobby: which controls the page really has.
         dump = getattr(adapter, "dump_dom", None)
         if dump is not None:
@@ -459,6 +495,12 @@ class BotController:
                 return
         if self._captions_on:
             self._read_captions_once(adapter)
+        elif now >= self._next_captions_try:
+            self._next_captions_try = now + CAPTIONS_RETRY_SECONDS
+            if adapter.enable_captions(timeout=CAPTIONS_RETRY_TIMEOUT_SECONDS,
+                                       tick=self._tick_heartbeat):
+                logger.info("Bot %s: captions are on now (retry)", self.bot.object_id)
+                self._captions_on = True
 
     def _tick_people(self, adapter: GoogleMeetAdapter, alone: AloneDetector,
                      now: float) -> bool:
@@ -497,7 +539,7 @@ class BotController:
             return
         self._next_takeover_check = now + TAKEOVER_CHECK_SECONDS
         close_old_connections()
-        if self.meeting.has_active_transcriber():
+        if self.meeting.has_admitted_transcriber():
             self._no_transcriber_since = None
             return
         if self._no_transcriber_since is None:

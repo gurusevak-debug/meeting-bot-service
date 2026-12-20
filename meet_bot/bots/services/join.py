@@ -28,7 +28,11 @@ Outcome = Literal["created", "joined", "reopened"]
 
 
 class SpeakingBotConflict(Exception):
-    """A live speaking bot already holds the meeting's speaking claim (Req 3.2)."""
+    """A live speaking bot already holds the meeting's speaking claim (Req 3.2).
+
+    No longer raised by join_meeting (a later bot now joins silent); kept so existing
+    imports and handlers keep working.
+    """
 
     def __init__(self, existing_object_id: str) -> None:
         self.existing_object_id = existing_object_id
@@ -123,9 +127,9 @@ def _merge_request_options(meeting: Meeting, req: JoinRequest) -> tuple[str, ...
 def join_meeting(req: JoinRequest, now: datetime | None = None) -> JoinResult:
     """Create a bot for the request in the right occurrence with the right role.
 
-    Raises ValidationError (bad languages, option cap; maps to HTTP 400) and
-    SpeakingBotConflict (maps to 409). Either rolls back everything, including a newly
-    created, reopened or stale-ended occurrence.
+    Raises ValidationError (bad languages, option cap; maps to HTTP 400), which rolls back
+    everything, including a newly created, reopened or stale-ended occurrence. A later bot
+    is never refused: it joins as a silent listener.
     """
     now = now or timezone.now()
     validate_languages("translate_to", req.translate_to)
@@ -136,10 +140,15 @@ def join_meeting(req: JoinRequest, now: datetime | None = None) -> JoinResult:
     meeting, outcome = _select_occurrence(key, req, now)
     warnings = _merge_request_options(meeting, req)
     live = _live_bots(meeting, now)
-    if req.can_speak:
-        existing = live.filter(can_speak=True).order_by("created_at", "id").first()
-        if existing is not None:
-            raise SpeakingBotConflict(existing.object_id)
+    can_speak = req.can_speak
+    if live.exists():
+        # Only the first live bot of a meeting may speak. Every later bot joins silent, as a
+        # listener, whatever it asked for, so nobody is turned away and the first bot keeps
+        # talking undisturbed.
+        if can_speak:
+            warnings = warnings + ("speaking_off: this meeting already has a bot, so this "
+                                   "bot joins as a silent listener",)
+        can_speak = False
     # The first live bot transcribes; later ones listen, regardless of can_speak (Req 2.1).
     has_transcriber = live.filter(role=Bot.Role.TRANSCRIBER).exists()
     role = Bot.Role.LISTENER if has_transcriber else Bot.Role.TRANSCRIBER
@@ -150,7 +159,7 @@ def join_meeting(req: JoinRequest, now: datetime | None = None) -> JoinResult:
             role=Bot.Role.LISTENER, demoted_at=now, updated_at=now)
     # The initial heartbeat makes the new bot count as alive right away.
     bot = Bot.objects.create(meeting=meeting, name=req.name, role=role,
-                             can_speak=req.can_speak, last_heartbeat=now)
+                             can_speak=can_speak, last_heartbeat=now)
     logger.info("Join %s: %s bot %s in meeting %s", outcome, role, bot.object_id,
                 meeting.object_id)
     return JoinResult(bot=bot, meeting=meeting, outcome=outcome, warnings=warnings)

@@ -329,7 +329,7 @@ class ApiRedactionTests(SecretAssertions, APITestCase):
                 self.assert_no_secret(r.content.decode() + full_log_text(logs), s.values(),
                                       "503 response/logs")
 
-    def test_409_and_201_bodies_never_contain_secrets(self):
+    def test_join_bodies_never_contain_secrets(self):
         for seed in SEEDS:
             with self.subTest(seed=seed):
                 rng = random.Random(seed)
@@ -341,11 +341,11 @@ class ApiRedactionTests(SecretAssertions, APITestCase):
                         created = self.join(url)
                         Bot.objects.filter(object_id=created.json()["object_id"]).update(
                             state=Bot.State.JOINED, last_heartbeat=timezone.now())
-                        conflict = self.join(url)
+                        later = self.join(url)   # a later bot joins as a silent listener
                 self.assertEqual(created.status_code, 201, created.content)
-                self.assertEqual(conflict.status_code, 409, conflict.content)
-                text = created.content.decode() + conflict.content.decode() + full_log_text(logs)
-                self.assert_no_secret(text, s.values(), "201/409 responses/logs")
+                self.assertEqual(later.status_code, 201, later.content)
+                text = created.content.decode() + later.content.decode() + full_log_text(logs)
+                self.assert_no_secret(text, s.values(), "201 responses/logs")
 
     def test_bot_detail_voice_status_never_contains_secrets(self):
         for seed in SEEDS:

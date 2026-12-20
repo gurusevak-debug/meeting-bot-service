@@ -10,7 +10,9 @@ from __future__ import annotations
 from django.test import SimpleTestCase
 
 from bots.bot_controller.activity_tracker import (
+    CAPTION_END,
     CAPTION_END_IDLE_MS,
+    CAPTION_START,
     CAPTION_UPDATE_MIN_MS,
     SIGNAL_GRACE_MS,
     TILE_DEBOUNCE_MS,
@@ -134,9 +136,25 @@ class CaptionBlockTests(SimpleTestCase):
         self.assertEqual(kinds(self.tracker.observe_captions([caption_row("Asha", "  ")], T0)),
                          [])
 
-    def test_the_bot_itself_is_ignored_in_captions(self):
+    def test_the_bots_own_captions_are_kept_without_a_presence(self):
+        # Its speech needs its name in the transcript; attendance still leaves it out.
         updates = self.tracker.observe_captions([caption_row("meet bot", "I am a bot")], T0)
-        self.assertEqual(kinds(updates), [])
+        self.assertEqual(kinds(updates), [CAPTION_START])
+        self.assertEqual(opens(updates), [])
+
+    def test_a_finished_row_left_on_screen_does_not_start_a_new_block(self):
+        row = [caption_row("Asha", "hello there")]
+        self.tracker.observe_captions(row, T0)
+        ended = self.tracker.observe_captions(row, T0 + 2000)       # idle -> block ends
+        self.assertEqual(kinds(ended), [CAPTION_END])
+        for later in (4000, 8000, 12000):                           # same text still shown
+            self.assertEqual(self.tracker.observe_captions(row, T0 + later), [])
+
+    def test_new_words_after_a_finished_row_start_a_new_block(self):
+        self.tracker.observe_captions([caption_row("Asha", "hello")], T0)
+        self.tracker.observe_captions([caption_row("Asha", "hello")], T0 + 2000)
+        updates = self.tracker.observe_captions([caption_row("Asha", "next point")], T0 + 3000)
+        self.assertEqual(kinds(updates), [CAPTION_START])
 
     def test_a_speaker_seen_only_in_captions_gets_a_caption_presence(self):
         updates = self.tracker.observe_captions([caption_row("Asha", "hello")], T0)

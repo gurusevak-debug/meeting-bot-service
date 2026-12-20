@@ -151,6 +151,46 @@ class ReadCaptionsTests(SimpleTestCase):
         )
 
 
+class CaptionNameTests(SimpleTestCase):
+    """Meet's 2026-12 caption rows: nameless follow-on rows, and "You" for the bot itself."""
+
+    @staticmethod
+    def _row(speaker_text, caption_text):
+        def row_find_elements(by, css):
+            if css == CAPTION_SPEAKER_SELECTOR:
+                return [mock.Mock(text=speaker_text)] if speaker_text else []
+            if css == CAPTION_TEXT_SELECTOR:
+                return [mock.Mock(text=caption_text)]
+            return []
+
+        row = mock.Mock()
+        row.find_elements.side_effect = row_find_elements
+        return row
+
+    def _read(self, rows):
+        adapter = GoogleMeetAdapter("https://meet.google.com/x", "Guru Bot")
+        adapter.driver = object()
+        region = mock.Mock()
+        region.find_elements.return_value = rows
+        adapter._find = lambda css: region if css == CAPTION_REGION_SELECTOR else None
+        return adapter.read_captions()
+
+    def test_a_nameless_row_belongs_to_the_named_row_above_it(self):
+        rows = [self._row("Guru Sevak", "Hello"), self._row("", "and one more thing")]
+        self.assertEqual(self._read(rows), [{"speaker_id": "Guru Sevak",
+                                             "speaker_name": "Guru Sevak",
+                                             "text": "and one more thing"}])
+
+    def test_you_is_the_bot_itself(self):
+        rows = [self._row("You", "How can I help?")]
+        self.assertEqual(self._read(rows), [{"speaker_id": "Guru Bot",
+                                             "speaker_name": "Guru Bot",
+                                             "text": "How can I help?"}])
+
+    def test_a_nameless_first_row_is_still_unknown(self):
+        self.assertEqual(self._read([self._row("", "mm")])[0]["speaker_id"], "unknown")
+
+
 # ---- English UI and exit page classification (spec task 1.5; Req 5.1) ----------------------
 #
 # Expected API (implemented in task 1.6, design §2.3):
