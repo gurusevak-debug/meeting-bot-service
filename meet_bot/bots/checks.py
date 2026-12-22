@@ -199,3 +199,28 @@ def check_allowed_languages(app_configs: Any = None, **kwargs: Any) -> list[Erro
         return [Error(f"TRANSCRIPT_ALLOWED_LANGUAGES has invalid codes: {bad!r}.",
                       hint=hint, id="bots.E004")]
     return []
+
+
+@register()
+def check_join_settings(app_configs: Any = None, **kwargs: Any) -> list[Error]:
+    """The slow guest join's environment settings (TASK-003).
+
+    The bot process reads MEETBOT_JOIN_PACE, MEETBOT_JOIN_ATTEMPTS,
+    MEETBOT_JOIN_RETRY_PAUSE_SECONDS and MEETBOT_CHROME_TIMEZONE from its environment; a bad
+    value would silently fall back to the default there, so it is reported here.
+    """
+    import os
+
+    from bots.google_meet.slow_join import join_config_errors
+
+    errors = [Error(problem, hint="Fix the value in .env.", id="bots.E007")
+              for problem in join_config_errors()]
+    zone = os.environ.get("MEETBOT_CHROME_TIMEZONE", "").strip()
+    if zone:
+        try:
+            ZoneInfo(zone)
+        except (ZoneInfoNotFoundError, ValueError):
+            errors.append(Error(f"MEETBOT_CHROME_TIMEZONE={zone!r} is not a time zone.",
+                                hint="Use an IANA name such as Asia/Kolkata, or leave it empty.",
+                                id="bots.E008"))
+    return errors

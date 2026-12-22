@@ -69,6 +69,16 @@ TAKEOVER_CHECK_SECONDS = 5.0
 # While waiting for admission, log what is on screen this often (a blank page means
 # Chrome is wedged, not that the host is slow).
 LOBBY_REPORT_SECONDS = 30.0
+# While waiting to be admitted, read the page this often (quietly, TASK-003). A refusal,
+# "Are you still there?" or a page back at the pre-join screen must be seen this many
+# times in a row before the bot acts on it (one read can catch a page mid-change).
+LOBBY_POLL_SECONDS = 3.0
+LOBBY_LOST_READS = 2
+# Bot.settings["join"]["outcome"] values.
+JOIN_ASKED = "asked"
+JOIN_ADMITTED = "admitted"
+JOIN_REFUSED = "refused_by_google"
+JOIN_DENIED = "denied"          # a person in the call said no
 # enable_captions timeout at promotion (shorter than at first admission, design §2.3).
 PROMOTE_CAPTIONS_TIMEOUT_SECONDS = 30
 # A transcriber whose captions did not come on keeps trying this often, each try this long,
@@ -202,10 +212,24 @@ class BotController:
             self._start_virtual_mic()        # vmic for every media bot (Talk_In needs it)
             self._prepare_capture(adapter)   # speakers/recorders: meet_out_<id>, BEFORE Chrome
             adapter.start()
-            adapter.join()
+            # The live view starts before the join, so the ~1 minute slow join can be watched.
+            self._start_screen_stream(adapter)
+            set_tick = getattr(adapter, "set_tick", None)
+            if set_tick is not None:
+                set_tick(self._tick_heartbeat)     # the slow join waits for minutes
+            if adapter.join() is False:
+                # Google refused every attempt (or the page never became usable, or a
+                # person said no): end now with the attempts on record instead of
+                # waiting for the whole max time.
+                logger.warning("Bot %s: no join attempt got through; giving up",
+                               self.bot.object_id)
+                self._record_join(adapter, self._join_failure(adapter))
+                self._debug_screenshot(adapter, "refused")
+                self._end_reason = Bot.EndReason.NEVER_ADMITTED
+                return
+            self._record_join(adapter, JOIN_ASKED)
             self._set_state(Bot.State.JOINED)
             self._debug_screenshot(adapter, "joined")
-            self._start_screen_stream(adapter)
             self._start_audio_server()
             self._end_reason = self._attend(adapter)
         except KeyboardInterrupt:
@@ -279,17 +303,87 @@ class BotController:
         the bot sits in the lobby and is_in_meeting() is False. Poll patiently (updating the
         heartbeat) until admitted or out of time. Nothing voice-related runs in the lobby,
         so a never-admitted bot makes zero LiveKit contact (Req 6.2, 6.3).
+
+        With a quiet adapter (`lobby_state`, TASK-003) the page is read without running
+        any script in it, and losing the place in the queue - Google's refusal, being sent
+        home, "Are you still there?", or the pre-join screen again - starts a new join
+        attempt (`retry_join`); when none is left the wait ends at once.
         """
+        lobby_state = getattr(adapter, "lobby_state", None)
         next_report = time.time() + LOBBY_REPORT_SECONDS
+        lost_reads, last_lost = 0, ""
         while time.time() < deadline:
             self._heartbeat()
-            if adapter.is_in_meeting():
-                return True
+            state = lobby_state() if lobby_state is not None else None
+            if not isinstance(state, str):
+                # A plain adapter: the old check, polled every poll_seconds.
+                if adapter.is_in_meeting():
+                    return True
+            elif state == "in_meeting":
+                # Confirmed by the full check before anything else runs.
+                if adapter.is_in_meeting():
+                    return True
+            elif state == "denied":
+                # A person said no: asking again would be rude.
+                logger.warning("Bot %s: the request to join was turned down",
+                               self.bot.object_id)
+                self._record_join(adapter, JOIN_DENIED)
+                return False
+            elif state in ("refused", "unanswered", "still_there", "pre_join"):
+                lost_reads = lost_reads + 1 if state == last_lost else 1
+                last_lost = state
+                if lost_reads >= LOBBY_LOST_READS:
+                    lost_reads, last_lost = 0, ""
+                    if not self._join_again(adapter, state):
+                        return False
+                    next_report = time.time() + LOBBY_REPORT_SECONDS
+                    continue
+            else:
+                lost_reads, last_lost = 0, ""
             if time.time() >= next_report:
                 next_report = time.time() + LOBBY_REPORT_SECONDS
                 self._report_lobby(adapter)
-            time.sleep(self.poll_seconds)
+            time.sleep(self.poll_seconds if not isinstance(state, str)
+                       else max(self.poll_seconds, LOBBY_POLL_SECONDS))
         return False
+
+    def _join_again(self, adapter: GoogleMeetAdapter, reason: str) -> bool:
+        """The bot lost its place while waiting: try a new join attempt, or give up."""
+        logger.warning("Bot %s: while waiting to be admitted the page shows %s",
+                       self.bot.object_id, reason)
+        self._debug_screenshot(adapter, f"lobby_{reason}")
+        retry = getattr(adapter, "retry_join", None)
+        asked = False
+        if retry is not None:
+            try:
+                asked = bool(retry(reason))
+            except Exception:
+                logger.exception("Bot %s: the new join attempt failed", self.bot.object_id)
+        self._record_join(adapter, JOIN_ASKED if asked else JOIN_REFUSED)
+        if not asked:
+            logger.warning("Bot %s: no join attempt left; it was not let in",
+                           self.bot.object_id)
+        return asked
+
+    @staticmethod
+    def _join_failure(adapter: GoogleMeetAdapter) -> str:
+        """refused_by_google, or denied when the last attempt was turned down in the call."""
+        attempts = getattr(adapter, "join_attempts", None) or []
+        last = attempts[-1].get("outcome") if attempts and isinstance(attempts[-1], dict) else None
+        return JOIN_DENIED if last == "denied" else JOIN_REFUSED
+
+    def _record_join(self, adapter: GoogleMeetAdapter, outcome: str) -> None:
+        """Write the join attempts and their outcome to Bot.settings["join"]. Never raises."""
+        summary = getattr(adapter, "join_summary", None)
+        if summary is None:                  # an adapter without the slow join
+            return
+        try:
+            join = dict(summary())
+            join["outcome"] = outcome
+            close_old_connections()
+            self.bot.settings = merge_bot_setting(self.bot.pk, "join", join)
+        except Exception:
+            logger.exception("Bot %s: could not record the join outcome", self.bot.object_id)
 
     def _report_lobby(self, adapter: GoogleMeetAdapter) -> None:
         """Log what the bot sees while it waits, so a stuck lobby explains itself.
@@ -326,6 +420,7 @@ class BotController:
     def _on_admitted(self, adapter: GoogleMeetAdapter) -> None:
         """Runs once, the first time is_in_meeting() is True (shared by both roles)."""
         logger.info("Bot %s was admitted to the meeting", self.bot.object_id)
+        self._record_join(adapter, JOIN_ADMITTED)
         self._settle_role_on_admission()
         self._dismiss_overlays(adapter)
         self._mark_occurrence_started()

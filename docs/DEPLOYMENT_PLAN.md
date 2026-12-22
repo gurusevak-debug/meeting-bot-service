@@ -68,12 +68,15 @@ Copy `.env.example` to `.env` and fill it in. Take the values from the secret st
 - `VOICE_INTEGRATION_ID`: **the same dev id the backend uses.**
 - Keep the defaults for `LIVEKIT_EXCLUDED_TRACKS` and `LIVEKIT_PLAYBACK_LATENCY_MS`.
 
-**Join behaviour:**
-- `MEETBOT_UI_MODE=humanized` (the default).
-- **Leave empty:** `MEETBOT_CHROME_PROFILE_DIR` (no Google login) and `CHROMEDRIVER_PATH`. On a laptop `CHROMEDRIVER_PATH` points to a local file that does not exist in the container. Empty means Selenium Manager fetches the matching driver.
+**Join behaviour (the slow, quiet guest join, TASK-003):**
+- `MEETBOT_UI_MODE=humanized` (the default) and `MEETBOT_JOIN_PACE=slow` (the default).
+- `MEETBOT_CHROME_TIMEZONE=Asia/Kolkata`: Chrome's time zone matches the server's Mumbai IP. Only Chrome gets it; logs stay in UTC.
+- `MEETBOT_PATCH_CHROMEDRIVER=true` (the default): the bot removes ChromeDriver's automation marker before Chrome starts. It writes a patched copy of the driver to `/home/app/.cache/meetbot` inside the container. No image change is needed, and every new driver version is patched automatically.
+- **Leave empty:** `MEETBOT_CHROME_PROFILE_DIR` (guest only, no Google login) and `CHROMEDRIVER_PATH`. On a laptop `CHROMEDRIVER_PATH` points to a local file that does not exist in the container. Empty means Selenium Manager fetches the matching driver, and the bot patches it.
+- **Backend:** set `MEETBOT_JOIN_LEAD_SECONDS=60` in the backend, so the bot is sent about a minute before the start. The slow join takes about 60–75 s to ask, so the request arrives near the start time. Don't send it more than a few minutes early: after about 10 minutes on one screen, Meet asks "Are you still there?" and sends the guest home.
 
 **Optional:**
-- `MEETBOT_JOIN_ATTEMPTS` (default 4) and `MEETBOT_BLOCKED_RELOADS` (default 8).
+- `MEETBOT_JOIN_ATTEMPTS` (default 3) and `MEETBOT_JOIN_RETRY_PAUSE_SECONDS` (default 45). Each retry runs in a fresh browser. `MEETBOT_BLOCKED_RELOADS` is gone.
 - `LEAVE_WHEN_ALONE_SECONDS`, `LEAVE_WHEN_ALONE_INITIAL_SECONDS` and `TRANSCRIBER_TAKEOVER_SECONDS` (default 60).
 - `DISPLAY_TIME_ZONE`, for example `Asia/Kolkata`.
 

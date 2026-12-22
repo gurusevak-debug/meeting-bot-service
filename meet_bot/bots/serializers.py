@@ -38,6 +38,7 @@ class BotSerializer(serializers.ModelSerializer):
 
     meeting = serializers.CharField(source="meeting.object_id", read_only=True)
     voice = serializers.SerializerMethodField()
+    join = serializers.SerializerMethodField()
 
     class Meta:
         model = Bot
@@ -51,6 +52,7 @@ class BotSerializer(serializers.ModelSerializer):
             "updated_at",
             "can_speak",
             "voice",
+            "join",
         ]
 
     def get_voice(self, bot: Bot) -> dict:
@@ -59,6 +61,26 @@ class BotSerializer(serializers.ModelSerializer):
             return {}
         voice = (bot.settings or {}).get("voice") or {}
         return {key: voice[key] for key in VOICE_STATUS_KEYS if key in voice}
+
+    def get_join(self, bot: Bot) -> dict:
+        """How the guest join went (TASK-003): outcome, pace and one entry per attempt.
+
+        outcome: asked | admitted | refused_by_google | denied; an attempt's outcome:
+        asked, in_meeting, refused_on_load, refused_after_ask, denied, unanswered,
+        page_not_ready,
+        no_name_box, no_join_button or error ("then" says what happened later while it
+        waited).
+        Only known keys are copied.
+        """
+        join = (bot.settings or {}).get("join") or {}
+        if not isinstance(join, dict):
+            return {}
+        attempt_keys = ("attempt", "outcome", "pace", "started_at", "seconds",
+                        "asked_after_seconds", "then")
+        attempts = [{k: a[k] for k in attempt_keys if k in a}
+                    for a in join.get("attempts") or [] if isinstance(a, dict)]
+        return {"outcome": join.get("outcome"), "pace": join.get("pace"),
+                "attempts": attempts} if join else {}
 
 
 class RecordingSerializer(serializers.ModelSerializer):

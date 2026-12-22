@@ -1,5 +1,6 @@
 import logging
 import os
+import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from selenium.common.exceptions import TimeoutException
+from selenium.webdriver.chrome.service import Service
 
 import json
 from pathlib import Path
@@ -33,7 +35,21 @@ from bots.google_meet.activity_js import (
     TILE_SELECTOR,
 )
 
+from bots.google_meet import quiet_page, slow_join
+from bots.google_meet.chromedriver_patch import driver_without_marker, patch_enabled
+# Meet's texts live in quiet_page.py (shared with the quiet reader); re-exported here.
+from bots.google_meet.quiet_page import (  # noqa: F401
+    BLOCKED_TEXTS,
+    GUEST_BUTTON_TEXTS,
+    JOIN_BUTTON_TEXTS,
+    WAITING_ROOM_TEXTS,
+)
+
 logger = logging.getLogger(__name__)
+
+# Chrome's time zone (TASK-003): e.g. Asia/Kolkata so it matches where the server's IP is.
+# Empty = the process's own time zone. Only Chrome gets it; the logs keep theirs.
+CHROME_TIMEZONE_ENV = "MEETBOT_CHROME_TIMEZONE"
 
 
 class _HumanInputUnavailable(Exception):
@@ -115,16 +131,12 @@ TURN_ON_CAPTIONS_SELECTOR = 'button[aria-label="Turn on captions"]'
 TURN_OFF_CAPTIONS_SELECTOR = 'button[aria-label="Turn off captions"]'
 # The area where caption text appears. This is the selector MOST likely to need tuning.
 CAPTION_REGION_SELECTOR = 'div[role="region"][aria-label="Captions"]'
-# Visible text on the button that joins the meeting. We try each one.
-JOIN_BUTTON_TEXTS = ("Join now", "Ask to join")
-# The guest option Meet may show before the name box.
-GUEST_BUTTON_TEXTS = ("Continue as guest", "Join as a guest", "Join as guest")
-# Google's refusal screen for a guest it believes is automated.
-BLOCKED_TEXTS = ("You can't join this video call", "You can\u2019t join this video call")
+# JOIN_BUTTON_TEXTS, GUEST_BUTTON_TEXTS, BLOCKED_TEXTS, WAITING_ROOM_TEXTS: quiet_page.py.
 # How the pre-join screen is operated:
-#   humanized (default): real X11 mouse/keyboard events with human-like paths/timing
-#                        (bots/google_meet/human_input.py); needs python-xlib + Xvfb.
-#   keyboard: Selenium key events only (the previous behaviour).
+#   humanized (default): the slow, quiet guest join (slow_join.py): real X11 mouse and
+#                        keyboard on the bot's own Xvfb, the page read only through DevTools
+#                        DOM commands; needs python-xlib + Xvfb.
+#   keyboard: Selenium key events only (the old behaviour; no Xvfb needed).
 UI_MODE_ENV = "MEETBOT_UI_MODE"
 # Meet shows this button ONLY when the mic is currently muted. (May need tuning, like captions.)
 TURN_ON_MIC_SELECTOR = 'button[aria-label*="Turn on microphone"]'
@@ -177,14 +189,8 @@ LOBBY_SELECTORS: tuple[str, ...] = (
 # camera buttons, "Chat with everyone". So none of IN_MEETING_SELECTORS can tell it from a
 # real call, and a bot still waiting to be admitted looked admitted: it then tried to turn
 # captions on (there is no captions button yet), gave up after 60 s and transcribed with
-# no speaker names. Only the text on the page tells the two apart (seen 2026-12-20).
-WAITING_ROOM_TEXTS: tuple[str, ...] = (
-    "Please wait until a meeting host brings you into the call",
-    "Asking to be let in",
-    "You'll join the call when someone lets you in",
-    "You\u2019ll join the call when someone lets you in",
-    "Waiting for the host",
-)
+# no speaker names. Only the text on the page tells the two apart (seen 2026-12-20):
+# WAITING_ROOM_TEXTS (quiet_page.py).
 # Meet's keyboard shortcut for captions: the fallback when no button can be found.
 CAPTIONS_SHORTCUT = "c"
 
@@ -249,11 +255,16 @@ class GoogleMeetAdapter:
         # Speaking bots: name of an EXISTING PulseAudio sink Chrome must play the meeting
         # into (BotController creates it before start()). None = today's behavior.
         self.output_sink: str | None = None
-        self._human = None
         # (kind, selector) of the last meeting-state decision, so it is logged on change
         # only instead of once per poll.
         self._last_signal: tuple[str, str] | None = None
         self._warned_no_caption_rows = False
+        # The slow, quiet join (TASK-003): one record per attempt, a keep-alive callback
+        # the controller sets for the long waits, the settings read at the first join.
+        self.join_attempts: list[dict] = []
+        self._tick: Callable[[], None] | None = None
+        self._join_config: slow_join.JoinConfig | None = None
+        self._rng = random.Random()
 
     # ---- lifecycle: start / leave ---------------------------------------
     def start(self) -> None:
@@ -270,7 +281,14 @@ class GoogleMeetAdapter:
             os.environ.pop("WAYLAND_DISPLAY", None)
             os.environ.pop("XDG_SESSION_TYPE", None)
             logger.info("Virtual display (Xvfb) started on :%s", self._display.display)
+        self._launch_chrome()
 
+    def _launch_chrome(self) -> None:
+        """Start Chrome (and chromedriver) on the current DISPLAY with a fresh profile.
+
+        Guest only for now (2026-12-22): MEETBOT_CHROME_PROFILE_DIR stays empty, so every
+        start, and so every join attempt, gets a new temporary profile.
+        """
         options = Options()
         # IMPORTANT: no --headless. Google Meet blocks headless Chrome.
         options.page_load_strategy = "eager"   # don't wait for full 'load' event, only DOM-ready
@@ -326,15 +344,41 @@ class GoogleMeetAdapter:
         options.add_argument("--use-angle=swiftshader")
         options.add_argument("--enable-unsafe-swiftshader")
         # Optional chromedriver override (env CHROMEDRIVER_PATH); default = Selenium Manager.
-        driver_path = os.environ.get("CHROMEDRIVER_PATH", "").strip()
-        if driver_path:
-            from selenium.webdriver.chrome.service import Service
-            self.driver = webdriver.Chrome(service=Service(executable_path=driver_path),
-                                           options=options)
-        else:
-            self.driver = webdriver.Chrome(options=options)
+        # Either way the driver's automation marker is removed first (TASK-003).
+        driver_path = os.environ.get("CHROMEDRIVER_PATH", "").strip() or None
+        if patch_enabled():
+            driver_path = driver_without_marker(driver_path, options)
+        self.driver = webdriver.Chrome(
+            service=Service(executable_path=driver_path, env=self._chrome_environment()),
+            options=options)
         self.driver.set_page_load_timeout(30)  # fail fast & clean instead of hanging on a stuck load
         logger.info("Chrome started")
+
+    @staticmethod
+    def _chrome_environment() -> dict[str, str] | None:
+        """The environment for chromedriver (and so Chrome): ours, plus TZ if one is set."""
+        zone = os.environ.get(CHROME_TIMEZONE_ENV, "").strip()
+        if not zone:
+            return None
+        logger.info("Chrome time zone: %s", zone)
+        return {**os.environ, "TZ": zone}
+
+    def _restart_browser(self) -> None:
+        """Quit Chrome and start a new one (fresh profile: no cookies from a refusal).
+
+        The Xvfb screen, and so the live view and the audio devices, stay as they are.
+        """
+        if self.driver is not None:
+            try:
+                self.driver.quit()
+            except Exception as exc:
+                logger.warning("Error quitting Chrome before a new join attempt: %s", exc)
+            self.driver = None
+        self._launch_chrome()
+
+    def set_tick(self, tick: Callable[[], None] | None) -> None:
+        """A keep-alive (heartbeat) callback for the long waits of the slow join."""
+        self._tick = tick
 
     def leave(self) -> None:
         """Close Chrome and stop the fake screen. Safe to call more than once."""
@@ -350,11 +394,27 @@ class GoogleMeetAdapter:
         logger.info("Adapter cleaned up")
 
     # ---- joining ---------------------------------------------------------
-    def join(self, timeout: int = 30) -> None:
-        """Open the meeting, type the bot's name, and click a Join button."""
+    def join(self, timeout: int = 30) -> bool | None:
+        """Open the meeting and ask to join as a guest.
+
+        Humanized mode (the default) runs the slow, quiet join (slow_join.py) with up to
+        MEETBOT_JOIN_ATTEMPTS attempts, each after the first in a fresh browser. Returns
+        True once the bot has asked to join (or is in), False when no attempt got through
+        (Google refused it, or the page never became usable). Keyboard mode returns None:
+        it cannot tell.
+        """
         if self.driver is None:
             raise RuntimeError("Call start() before join()")
+        if self._ui_mode() == "humanized":
+            try:
+                return self._join_attempts()
+            except _HumanInputUnavailable as exc:
+                logger.warning("Humanized join unavailable (%s); using keyboard mode", exc)
+        self._open_meeting()
+        self._join_with_keyboard(timeout)
+        return None
 
+    def _open_meeting(self) -> None:
         try:
             self.driver.get(self.meeting_url)
         except TimeoutException:
@@ -362,28 +422,8 @@ class GoogleMeetAdapter:
             # some background request just didn't finish. Log and continue rather than fail.
             logger.warning("Page load timed out after %ss; continuing since DOM should be ready", 30)
 
-
-        if self._ui_mode() == "humanized":
-            try:
-                # Google sometimes refuses the guest right after "Ask to join" too;
-                # a fresh attempt (reload + the whole pre-join again) usually passes.
-                attempts = int(os.environ.get("MEETBOT_JOIN_ATTEMPTS", "4"))
-                for attempt in range(1, attempts + 1):
-                    if self._join_humanized(timeout):
-                        return
-                    if attempt < attempts:
-                        logger.warning("Join attempt %d/%d refused by Google; retrying",
-                                       attempt, attempts)
-                        time.sleep(3 + 4 * attempt)
-                        try:
-                            self.driver.get(self.meeting_url)
-                        except TimeoutException:
-                            pass
-                logger.warning("Google refused all %d join attempts", attempts)
-                return
-            except _HumanInputUnavailable as exc:
-                logger.warning("Humanized join unavailable (%s); using keyboard mode", exc)
-
+    def _join_with_keyboard(self, timeout: int) -> None:
+        """The old keyboard-only join (MEETBOT_UI_MODE=keyboard, or no Xvfb)."""
         time.sleep(10)
         # Keyboard only from here on: mouse/JavaScript clicks on Meet's pre-join screen
         # get the guest refused ("You can't join this video call"); typing the name
@@ -432,132 +472,129 @@ class GoogleMeetAdapter:
             return "keyboard"
         return mode
 
-    def _join_humanized(self, timeout: int) -> bool:
-        """Operate Meet's pre-join screen like a person: real mouse moves and clicks on
-        the guest button, the name box, the camera button and the join button, and the
-        name typed key by key, all as X11 input on the bot's private virtual screen."""
-        try:
-            from bots.google_meet.human_input import HumanInput
-            human = HumanInput(os.environ.get("DISPLAY"))
-        except Exception as exc:  # python-xlib missing, no X display, no XTEST
-            raise _HumanInputUnavailable(exc) from exc
-        self._human = human
-        try:
-            # A person waits for the page to settle and glances around it.
-            time.sleep(human.rng.uniform(6, 9))
-            human.move_to(int(human.rng.uniform(400, 880)), int(human.rng.uniform(250, 470)))
-            time.sleep(human.rng.uniform(0.8, 2.0))
-            # Google's refusal on page load is often only for that one load: opening
-            # the meeting again usually gives the normal pre-join screen (seen
-            # 2026-12-19: blocked twice, fine on the third load).
-            reloads = int(os.environ.get("MEETBOT_BLOCKED_RELOADS", "8"))
-            for attempt in range(1, reloads + 1):
-                if not self._blocked():
-                    break
-                logger.warning("Google refused the guest on page load; reloading (%d/%d)",
-                               attempt, reloads)
-                time.sleep(human.rng.uniform(1.0, 3.0))
-                try:
-                    self.driver.get(self.meeting_url)
-                except TimeoutException:
-                    pass
-                time.sleep(human.rng.uniform(3.0, 5.0))
-            if self._blocked():
-                logger.warning("Google still refuses the guest after %d reloads", reloads)
+    # ---- the slow, quiet join (TASK-003) ------------------------------------------------
+    def _config(self) -> slow_join.JoinConfig:
+        if self._join_config is None:
+            self._join_config = slow_join.join_config()
+        return self._join_config
+
+    def _join_attempts(self) -> bool:
+        """Run join attempts until one gets through or none is left (see join())."""
+        config = self._config()
+        while len(self.join_attempts) < config.attempts:
+            number = len(self.join_attempts) + 1
+            if self.join_attempts:
+                # A pause like a person trying again, then a new browser: a fresh profile
+                # carries no cookies from the refusal.
+                pause = config.retry_pause * self._rng.uniform(0.5, 1.5)
+                logger.warning("Join attempt %d/%d in %.0f s, in a fresh browser", number,
+                               config.attempts, pause)
+                self._sleep_with_tick(pause)
+                self._restart_browser()
+            outcome = self._one_attempt(number, config)
+            if outcome in slow_join.SUCCESS_OUTCOMES:
+                return True
+            if outcome == slow_join.DENIED:     # a person said no: never ask again
                 return False
+        logger.warning("No join attempt got through (%d tried)", len(self.join_attempts))
+        return False
 
-            guest = self._find_button_containing(GUEST_BUTTON_TEXTS, 5)
-            if guest is not None and self._human_click(guest):
-                logger.info("Clicked 'Continue as guest' (human input)")
-                time.sleep(human.rng.uniform(2.5, 4.0))
-
-            name_box = self._wait_for(NAME_INPUT_SELECTOR, timeout)
-            if name_box is not None:
-                self._human_click(name_box)
-                time.sleep(human.rng.uniform(0.4, 0.9))
-                human.type_text(self.display_name)
-                logger.info("Typed display name (human input): %s", self.display_name)
-                time.sleep(human.rng.uniform(0.6, 1.4))
-            else:
-                logger.info("No name box found (signed in?)")
-
-            camera = self._find(TURN_OFF_CAMERA_SELECTOR)
-            if camera is not None and self._human_click(camera):
-                logger.info("Turned the camera off (human click) before joining")
-                time.sleep(human.rng.uniform(0.8, 1.6))
-
-            join_button = self._find_enabled_join_button(10)
-            if join_button is not None and self._human_click(join_button):
-                logger.info("Clicked the join button (human input)")
-            elif name_box is not None:
-                logger.info("No clickable join button; pressing Enter in the name box")
-                human.press("Return")
-            else:
-                logger.info("No join button visible")
-            time.sleep(3)
-            if self._blocked():
-                logger.warning("Google refused the guest after the join request")
-                return False
-            return True
+    def _one_attempt(self, number: int, config: slow_join.JoinConfig) -> str:
+        human = self._human_input()          # before opening the page: keyboard fallback
+        began = time.time()
+        flow = None
+        try:
+            self._open_meeting()
+            flow = slow_join.GuestJoin(quiet_page.QuietPage(self.driver), human,
+                                       self.display_name, config.pace, rng=self._rng,
+                                       tick=self._tick)
+            outcome = flow.run()
+        except Exception:
+            logger.exception("Join attempt %d failed", number)
+            outcome = "error"
         finally:
             human.close()
-            self._human = None
+        asked_after = flow.asked_after if flow is not None else None
+        self.join_attempts.append({
+            "attempt": number,
+            "outcome": outcome,
+            "pace": config.pace.name,
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(began)),
+            "seconds": round(time.time() - began),
+            "asked_after_seconds": round(asked_after) if asked_after is not None else None,
+        })
+        logger.info("Join attempt %d/%d: %s", number, config.attempts, outcome)
+        return outcome
 
-    def _human_click(self, element) -> bool:
-        """Move the real (virtual-screen) mouse to `element` and click it."""
-        from bots.google_meet.human_input import ELEMENT_SCREEN_BOX_JS, pick_point_in_box
+    def _human_input(self):
+        """The X11 mouse/keyboard of the bot's own screen (raises _HumanInputUnavailable)."""
         try:
-            box = self.driver.execute_script(ELEMENT_SCREEN_BOX_JS, element)
-            if not box or not box.get("inView"):
-                self.driver.execute_script(
-                    "arguments[0].scrollIntoView({block: 'center'});", element)
-                time.sleep(0.5)
-                box = self.driver.execute_script(ELEMENT_SCREEN_BOX_JS, element)
-            if not box or box["width"] <= 0 or box["height"] <= 0:
-                return False
-            x, y = pick_point_in_box(box, self._human.rng)
-            self._human.move_and_click(x, y)
-            return True
-        except Exception as exc:
-            logger.info("Human click failed: %s", exc)
-            return False
+            from bots.google_meet.human_input import HumanInput
+            return HumanInput(os.environ.get("DISPLAY"), rng=self._rng)
+        except Exception as exc:  # python-xlib missing, no X display, no XTEST
+            raise _HumanInputUnavailable(exc) from exc
 
-    def _find_button_containing(self, texts, timeout: int):
-        wanted = tuple(t.lower() for t in texts)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            for button in self.driver.find_elements(By.CSS_SELECTOR, 'button, [role="button"]'):
+    def _sleep_with_tick(self, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while (left := deadline - time.monotonic()) > 0:
+            time.sleep(min(left, 5.0))
+            if self._tick is not None:
                 try:
-                    if button.is_displayed() and any(
-                            w in (button.text or "").strip().lower() for w in wanted):
-                        return button
+                    self._tick()
                 except Exception:
-                    continue  # stale node
-            time.sleep(1)
-        return None
+                    logger.exception("tick callback failed between join attempts")
 
-    def _find_enabled_join_button(self, timeout: int):
-        """The 'Ask to join' / 'Join now' button once it is enabled (it stays disabled
-        until a name is entered)."""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            button = self._find_button_containing(JOIN_BUTTON_TEXTS, 1)
-            try:
-                if button is not None and button.is_enabled() and \
-                        button.get_attribute("aria-disabled") != "true" and \
-                        button.get_attribute("disabled") is None:
-                    return button
-            except Exception:
-                pass
-            time.sleep(0.5)
-        return None
+    def retry_join(self, reason: str = "refused") -> bool:
+        """Ask again after the bot lost its place while waiting to be admitted.
 
-    def _blocked(self) -> bool:
-        try:
-            text = self.driver.find_element(By.TAG_NAME, "body").text or ""
-        except Exception:
+        `reason` is what the admission wait saw (refused, still_there, pre_join); it is
+        added to the last attempt's record. Returns True when a new attempt got through,
+        False when none is left (or this is not the humanized join).
+        """
+        if self.join_attempts:
+            self.join_attempts[-1]["then"] = reason
+        if self.driver is None or self._ui_mode() != "humanized":
             return False
-        return any(b.lower() in text.lower() for b in BLOCKED_TEXTS)
+        if len(self.join_attempts) >= self._config().attempts:
+            logger.warning("No join attempt left after the bot was %s while waiting", reason)
+            return False
+        try:
+            return self._join_attempts()
+        except _HumanInputUnavailable as exc:
+            logger.warning("Cannot try again: %s", exc)
+            return False
+
+    def join_summary(self) -> dict:
+        """What the join did, for Bot.settings["join"] and the bot API."""
+        return {"pace": self._config().pace.name if self._join_config else None,
+                "attempts": [dict(a) for a in self.join_attempts]}
+
+    # The admission wait reads the page quietly too (no script in the page until admitted).
+    LOBBY_STATES = {
+        quiet_page.IN_MEETING: "in_meeting",
+        quiet_page.WAITING: "waiting",
+        quiet_page.DENIED: "denied",
+        quiet_page.UNANSWERED: "unanswered",
+        quiet_page.BLOCKED: "refused",
+        quiet_page.LEFT: "refused",
+        quiet_page.STILL_THERE: "still_there",
+        quiet_page.CHOOSER: "pre_join",
+        quiet_page.NAME_BOX: "pre_join",
+        quiet_page.JOIN_READY: "pre_join",
+    }
+
+    def lobby_state(self) -> str:
+        """in_meeting | waiting | denied | unanswered | refused | still_there | pre_join |
+        unknown,
+        read quietly (DevTools DOM commands only)."""
+        if self.driver is None:
+            return "unknown"
+        try:
+            view = quiet_page.QuietPage(self.driver).snapshot()
+        except Exception as exc:
+            logger.debug("Quiet lobby read failed: %s", type(exc).__name__)
+            return "unknown"
+        return self.LOBBY_STATES.get(view.state, "unknown")
 
     # ---- captions --------------------------------------------------------
     def enable_captions(self, timeout: int = 60, poll_seconds: float = 1.0,
@@ -964,55 +1001,50 @@ class GoogleMeetAdapter:
         """Write what Chrome actually shows to `path` (JSON). Never raises.
 
         The inventory of every aria-label, role and button text on the page is what turns
-        "the bot did nothing and we do not know why" into a one-line selector fix.
+        "the bot did nothing and we do not know why" into a one-line selector fix. Read
+        through DevTools DOM commands (no script in the page): it runs in the lobby too.
         """
         if self.driver is None:
             return None
-        script = """
-        const seen = [];
-        document.querySelectorAll('button,[role="button"],input,[role="region"],[data-participant-id]')
-          .forEach((el) => {
-            seen.push({tag: el.tagName.toLowerCase(),
-                       role: el.getAttribute('role') || '',
-                       label: el.getAttribute('aria-label') || '',
-                       text: (el.innerText || '').trim().slice(0, 40)});
-          });
-        return {url: location.href, title: document.title,
-                text: (document.body ? document.body.innerText : '').slice(0, 1000),
-                elements: seen.slice(0, 400)};
-        """
         try:
-            data = self.driver.execute_script(script)
+            page = quiet_page.QuietPage(self.driver)
+            view = page.snapshot()
+            doc = page.last_document
+            seen = [{"tag": e.tag.lower(), "role": e.attrs.get("role", ""),
+                     "label": e.attrs.get("aria-label", ""), "text": e.text[:40],
+                     "drawn": page.box(e) is not None}
+                    for e in doc.elements
+                    if e.is_button() or e.tag == "INPUT" or e.attrs.get("role") == "region"
+                    or "data-participant-id" in e.attrs][:400]
+            title = next((e.text for e in doc.elements if e.tag == "TITLE"), "")
+            data = {"url": doc.url, "title": title, "page": view.state,
+                    "text": doc.root_text[:1000], "elements": seen}
             Path(path).write_text(json.dumps(data, indent=1, ensure_ascii=False))
         except Exception as exc:
             logger.warning("The DOM dump could not be written (%s)", type(exc).__name__)
             return None
-        logger.info("Wrote a DOM dump to %s (%d elements)", path,
-                    len(data.get("elements") or []))
+        logger.info("Wrote a DOM dump to %s (%d elements)", path, len(seen))
         return path
 
-    
     def page_state(self) -> dict:
         """A tiny snapshot of what Chrome shows: for diagnosing a lobby that never ends.
 
         A blank page here (no title, no text) means Chrome itself is wedged, not that the
         host has not admitted us yet - the two look identical from `is_in_meeting()`.
+        Read quietly (DevTools DOM commands), because it runs while waiting to be admitted.
         """
         if self.driver is None:
             return {"driver": False}
         state: dict = {"driver": True}
         try:
-            state["url"] = (self.driver.current_url or "")[:120]
-            state["title"] = (self.driver.title or "")[:80]
-            text = self.driver.execute_script(
-                "return document.body ? document.body.innerText.slice(0, 300) : '';")
-            state["text_len"] = len(text or "")
-            state["text"] = " ".join((text or "").split())[:160]
-            state["captions_button"] = bool(self._find(TURN_ON_CAPTIONS_SELECTOR)
-                                            or self._find(TURN_OFF_CAPTIONS_SELECTOR))
-            state["name_input"] = bool(self._find(NAME_INPUT_SELECTOR))
-            state["in_meeting_marker"] = self._find_any(IN_MEETING_SELECTORS) or ""
-            state["lobby_marker"] = self._find_any(LOBBY_SELECTORS) or ""
+            page = quiet_page.QuietPage(self.driver)
+            view = page.snapshot()
+            doc = page.last_document
+            title = next((e.text for e in doc.elements if e.tag == "TITLE"), "")
+            state.update(url=view.url[:120], title=title[:80], page=view.state,
+                         text_len=len(doc.root_text), text=doc.root_text[:160],
+                         name_input=view.name_box is not None,
+                         join_button=view.join_button is not None)
         except Exception as exc:        # a wedged renderer raises here; that is the finding
             state["error"] = type(exc).__name__
         return state

@@ -160,6 +160,21 @@ Goal: real users reach the API + live view + talk over HTTPS on one domain, with
 - Depends on: — (fixes a regression/gap found while testing the already-shipped Docker audio
   setup; not blocked on anything else in this backlog)
 
+### [~] TASK-003 — Google refuses the guest bot: slow, quiet guest join
+- Why: from 2026-12-21 Google refused every bot on the dev server ("You can't join this video
+  call", then sent to a page with "Sign in"), while the same image worked on 2026-12-20. The
+  join code made it worse: it missed a late "Continue as guest" button, checked for a refusal
+  for only 3 s, reported "joined" and then waited ~15 min. Evidence and analysis:
+  `docs/google-meet-join-fix-plan.md`. Decision: guest join only, no Google profile.
+- Do: see `task-003-slow-quiet-join.md`. A slow (~1 min) pre-join operated with real X11
+  mouse/keyboard and read through DevTools DOM commands only (no script in the page), fresh
+  browser per attempt, refusals noticed during the join and the admission wait, outcomes in
+  `Bot.settings["join"]`, chromedriver `cdc_` marker removed at start, Chrome time zone setting.
+- Acceptance: tests green; no Selenium script/element command runs inside the page before
+  "Ask to join"; a refused bot ends within ~2 min of its last attempt with the attempts
+  recorded; on the dev server, 5 slow joins into a test meeting are admitted (manual demo).
+- Depends on: —
+
 ## Phase D — AI Response & Voice Loop
 Goal: close the loop — the AI reads the meeting's live transcript (the same `Utterance` table
 already populated by the existing Google Meet closed-caption pipeline, once P6.6 fixes it) and

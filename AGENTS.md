@@ -60,6 +60,7 @@ meet-bot/
       services/          # occurrences.py (key lock, stale/reopen, numbering), join.py (join_meeting)
       google_meet/       # all Selenium/Chrome/DOM code
         google_meet_adapter.py
+        slow_join.py quiet_page.py human_input.py chromedriver_patch.py  # the guest join
       live/              # live view + talk
         screen_streamer.py     # x11vnc + websockify (noVNC)
         audio_inject.py        # PulseAudio virtual mic + audio websocket
@@ -121,6 +122,15 @@ meet-bot/
   failures never touch the transcript, the recording or cleanup - tests
   `test_activity_tracker.py`, `test_activity_recorder.py`, `test_activity_wiring.py` and the
   property test `test_capture_isolation_properties.py` (Property 17).
+- **Slow, quiet guest join (TASK-003).** Guest only, no Google profile (decided 2026-12-22).
+  `google_meet/slow_join.py` runs one attempt (about 1 min, `MEETBOT_JOIN_PACE`) with the real
+  X11 mouse and keyboard (`human_input.py`), reading the page ONLY through DevTools DOM commands
+  (`quiet_page.py`). Before the bot is admitted, never run a script or a Selenium element search
+  in the Meet page; use `QuietPage`. Retries (`MEETBOT_JOIN_ATTEMPTS`) each run in a fresh
+  browser. The admission wait re-joins when Google refuses the bot or sends it home, and never
+  after a person says no. Outcomes go to `Bot.settings["join"]` (API field `join`).
+  `chromedriver_patch.py` removes the driver's `cdc_` marker at start. Tests:
+  `test_quiet_page.py`, `test_slow_join.py`, `test_join_outcome.py`, `test_chromedriver_patch.py`.
 - **Non-blocking joins.** The API creates the bot row then spawns `run_bot` as a detached
   process; the request returns immediately with status/transcript/live/talk URLs.
 

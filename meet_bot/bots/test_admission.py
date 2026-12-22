@@ -216,23 +216,24 @@ class DomDumpTests(SimpleTestCase):
     """The evidence that turns a mystery into a one-line selector fix."""
 
     def test_the_dump_holds_the_pages_controls(self):
+        """Read through DevTools DOM commands only: it runs in the lobby (TASK-003)."""
+        from bots.test_quiet_page import FakeCdpDriver, in_call_screen
+
         adapter = adapter_for(FakePage())
-        adapter.driver.execute_script.return_value = {
-            "url": "https://meet.google.com/abc", "title": "Meet",
-            "text": "You are in the call",
-            "elements": [{"tag": "button", "role": "", "label": "Leave call",
-                          "text": ""}]}
+        adapter.driver = FakeCdpDriver(in_call_screen())      # no execute_script at all
         with tempfile.TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "dom.json")
             with self.assertLogs(ADAPTER.rstrip("."), logging.INFO):
                 self.assertEqual(adapter.dump_dom(path), path)
             data = json.loads(Path(path).read_text())
-        self.assertEqual(data["elements"][0]["label"], "Leave call")
-        self.assertEqual(data["title"], "Meet")
+        leave = next(e for e in data["elements"] if e["label"] == "Leave call")
+        self.assertTrue(leave["drawn"])
+        self.assertEqual(data["title"], "meet")
+        self.assertEqual(data["page"], "in_meeting")
 
     def test_a_failing_dump_is_reported_not_raised(self):
         adapter = adapter_for(FakePage())
-        adapter.driver.execute_script.side_effect = RuntimeError("renderer gone")
+        adapter.driver.execute_cdp_cmd.side_effect = RuntimeError("renderer gone")
         with self.assertLogs(ADAPTER.rstrip("."), logging.WARNING):
             self.assertIsNone(adapter.dump_dom("/tmp/does-not-matter.json"))
 

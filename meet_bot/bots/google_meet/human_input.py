@@ -41,9 +41,10 @@ _KEYSYM_NAMES = {
 }
 
 
-def bezier_path(start, end, rng: random.Random | None = None):
+def bezier_path(start, end, rng: random.Random | None = None, steps: int | None = None):
     """Return a list of (x, y) integer points from `start` to `end` along a random,
     gently curved path, spaced so that following them looks like a hand movement.
+    `steps` fixes the number of points (default: from the distance).
 
     Pure function (no X needed), so it can be unit-tested."""
     rng = rng or random
@@ -62,7 +63,8 @@ def bezier_path(start, end, rng: random.Random | None = None):
     c2 = (x0 + dx * rng.uniform(0.6, 0.8) + nx * bend * rng.uniform(0.3, 0.9),
           y0 + dy * rng.uniform(0.6, 0.8) + ny * bend * rng.uniform(0.3, 0.9))
 
-    steps = max(12, min(90, int(dist / rng.uniform(6, 11))))
+    if steps is None:
+        steps = max(12, min(90, int(dist / rng.uniform(6, 11))))
     points = []
     for i in range(1, steps + 1):
         t = i / steps
@@ -77,6 +79,39 @@ def bezier_path(start, end, rng: random.Random | None = None):
         if not points or points[-1] != point:
             points.append(point)
     return points
+
+
+# A real mouse reports its position 60-125 times a second; the X events here follow that
+# rhythm (TASK-003) instead of a burst of events a few milliseconds apart.
+MOUSE_EVENT_SECONDS = (0.008, 0.016)
+
+
+def movement_seconds(dist: float, rng: random.Random) -> float:
+    """How long a hand takes to move `dist` pixels: Fitts' law in spirit (0.25-0.9 s)."""
+    return min(0.9, 0.18 + 0.12 * math.log2(1 + dist / 20)) * rng.uniform(0.85, 1.2)
+
+
+def motion_schedule(dist: float, rng: random.Random) -> tuple[int, float]:
+    """(number of mouse events, seconds between them) for a move of `dist` pixels."""
+    total = movement_seconds(dist, rng)
+    step = rng.uniform(*MOUSE_EVENT_SECONDS)
+    return max(4, int(total / step)), step
+
+
+def wander_target(position, screen, rng: random.Random, margin: int = 40,
+                  top: int = 120) -> tuple[int, int]:
+    """Where an idle hand drifts next: 10-150 px away, never off the page area.
+
+    `screen` is (width, height); `top` keeps the pointer below Chrome's toolbar so an idle
+    hand never hovers the tab strip or the address bar.
+    """
+    x, y = position
+    width, height = screen
+    angle = rng.uniform(0, 2 * math.pi)
+    reach = rng.uniform(10, 150)
+    nx = min(max(int(x + math.cos(angle) * reach), margin), max(margin, width - margin))
+    ny = min(max(int(y + math.sin(angle) * reach), top), max(top, height - margin))
+    return nx, ny
 
 
 class HumanInput:
@@ -121,19 +156,44 @@ class HumanInput:
             over = self.rng.uniform(4, 12)
             ox = int(x + (x - start[0]) / dist * over + self.rng.uniform(-3, 3))
             oy = int(y + (y - start[1]) / dist * over + self.rng.uniform(-3, 3))
-            self._follow(bezier_path(start, (ox, oy), self.rng), dist)
+            self._follow(*self._path(start, (ox, oy)))
             self._pause(0.05, 0.15)
             start = (ox, oy)
-        self._follow(bezier_path(start, (x, y), self.rng), dist)
+        self._follow(*self._path(start, (x, y)))
 
-    def _follow(self, points, dist: float) -> None:
-        # Total movement time follows Fitts' law in spirit: longer moves take longer,
-        # but not proportionally (about 0.25 s to 0.9 s).
-        total = min(0.9, 0.18 + 0.12 * math.log2(1 + dist / 20)) * self.rng.uniform(0.85, 1.2)
-        per_step = total / max(1, len(points))
+    def _path(self, start, end):
+        """A curved path whose points are one mouse event apart, plus that spacing."""
+        steps, step = motion_schedule(math.hypot(end[0] - start[0], end[1] - start[1]),
+                                      self.rng)
+        return bezier_path(start, end, self.rng, steps=steps), step
+
+    def _follow(self, points, step: float) -> None:
         for px, py in points:
             self._motion(px, py)
-            time.sleep(max(0.002, per_step * self.rng.uniform(0.6, 1.4)))
+            time.sleep(step * self.rng.uniform(0.8, 1.25))
+
+    def screen_size(self) -> tuple[int, int]:
+        screen = self.display.screen()
+        return screen.width_in_pixels, screen.height_in_pixels
+
+    def idle(self, seconds: float) -> None:
+        """Wait `seconds` the way a person does: the hand rests, then drifts a little.
+
+        Never clicks. Used while the page loads and while "reading" the pre-join screen,
+        so the pointer is not frozen for half a minute and then darts to a button.
+        """
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            rest = min(left, self.rng.uniform(0.8, 3.5))
+            time.sleep(rest)
+            if deadline - time.monotonic() > 0.6 and self.rng.random() < 0.55:
+                start = self.position()
+                points, step = self._path(start, wander_target(start, self.screen_size(),
+                                                               self.rng))
+                self._follow(points, step)
 
     def click(self, button: int = 1) -> None:
         self._pause(0.06, 0.22)                           # settle before pressing
@@ -183,46 +243,14 @@ class HumanInput:
             self._pause(0.02, 0.06)
             self._key(m, False)
 
-    def type_text(self, text: str) -> None:
-        """Type `text` one key at a time with irregular, human-like gaps."""
+    def type_text(self, text: str, gap: tuple[float, float] = (0.07, 0.2)) -> None:
+        """Type `text` one key at a time with irregular, human-like gaps (`gap` seconds
+        between keys, plus small thinking pauses at spaces and now and then)."""
         for i, char in enumerate(text):
             self.press(char)
-            gap = self.rng.uniform(0.07, 0.2)
+            pause = self.rng.uniform(*gap)
             if char == " " or self.rng.random() < 0.08:
-                gap += self.rng.uniform(0.1, 0.35)        # small thinking pauses
+                pause += self.rng.uniform(0.1, 0.35)      # small thinking pauses
             if i == 0:
-                gap += self.rng.uniform(0.05, 0.2)
-            time.sleep(gap)
-
-
-# JavaScript that returns where an element is on the X screen: the element's box in
-# the page, plus where the page's top-left corner is on the screen (Chrome's window
-# position plus its toolbar height).
-ELEMENT_SCREEN_BOX_JS = """
-const el = arguments[0];
-const r = el.getBoundingClientRect();
-const dpr = window.devicePixelRatio || 1;
-const chromeX = (window.outerWidth - window.innerWidth) / 2;
-const chromeY = window.outerHeight - window.innerHeight - chromeX;
-return {
-  left: (window.screenX + chromeX + r.left) * dpr,
-  top: (window.screenY + chromeY + r.top) * dpr,
-  width: r.width * dpr,
-  height: r.height * dpr,
-  inView: r.width > 0 && r.height > 0 && r.top >= 0 && r.left >= 0 &&
-          r.bottom <= window.innerHeight && r.right <= window.innerWidth,
-};
-"""
-
-
-def pick_point_in_box(box: dict, rng: random.Random | None = None):
-    """A random point near the middle of an element's box (people rarely click the
-    exact centre, and never the very edge)."""
-    rng = rng or random
-    cx = box["left"] + box["width"] / 2
-    cy = box["top"] + box["height"] / 2
-    x = cx + rng.gauss(0, box["width"] / 8)
-    y = cy + rng.gauss(0, box["height"] / 8)
-    x = min(max(x, box["left"] + box["width"] * 0.2), box["left"] + box["width"] * 0.8)
-    y = min(max(y, box["top"] + box["height"] * 0.25), box["top"] + box["height"] * 0.75)
-    return int(round(x)), int(round(y))
+                pause += self.rng.uniform(0.05, 0.2)
+            time.sleep(pause)
