@@ -22,8 +22,9 @@ def text(value: str) -> dict:
     return {"nodeType": 3, "nodeName": "#text", "nodeValue": value, "backendNodeId": next(_ids)}
 
 
-def el(tag: str, *children, box=None, **attrs) -> dict:
-    """An element; `box` = (x, y, width, height) in page pixels, None = not drawn."""
+def el(tag: str, *children, box=None, click_through: bool = False, **attrs) -> dict:
+    """An element; `box` = (x, y, width, height) in page pixels, None = not drawn.
+    `click_through`: CSS ``pointer-events: none`` (a real click goes through it)."""
     raw = []
     for name, value in attrs.items():
         raw += [name.replace("_", "-"), value]
@@ -32,6 +33,8 @@ def el(tag: str, *children, box=None, **attrs) -> dict:
             "children": [text(c) if isinstance(c, str) else c for c in children]}
     if box is not None:
         node["_box"] = box
+    if click_through:
+        node["_click_through"] = True
     return node
 
 
@@ -61,8 +64,10 @@ def chooser_screen(guest_box=(980, 303, 140, 40)) -> dict:
 
 def name_screen(join_disabled: bool = True) -> dict:
     join = {"disabled": ""} if join_disabled else {}
+    # Meet's disabled buttons also have pointer-events: none.
     return page(el("input", box=(900, 260, 300, 50), type="text", aria_label="Your name"),
-                button("Ask to join", box=(950, 340, 160, 40), **join),
+                button("Ask to join", box=(950, 340, 160, 40), click_through=join_disabled,
+                       **join),
                 el("div", role="button", aria_label="Turn off camera", box=(400, 500, 50, 50)))
 
 
@@ -92,11 +97,14 @@ class FakeCdpDriver:
 
     def show(self, root: dict) -> None:
         self.root = root
-        self.boxes: list[tuple[int, tuple]] = []   # document order: later = on top
+        # (backend id, box, pointer-events: none), in document order: later = on top
+        self.boxes: list[tuple[int, tuple, bool]] = []
+        self.hit_params: list[dict] = []
 
         def walk(node):
             if "_box" in node:
-                self.boxes.append((node["backendNodeId"], node["_box"]))
+                self.boxes.append((node["backendNodeId"], node["_box"],
+                                   bool(node.get("_click_through"))))
             for child in node.get("children") or []:
                 walk(child)
         walk(root)
@@ -106,13 +114,17 @@ class FakeCdpDriver:
         if command == "DOM.getDocument":
             return {"root": self.root}
         if command == "DOM.getBoxModel":
-            for backend_id, (x, y, w, h) in self.boxes:
+            for backend_id, (x, y, w, h), _ in self.boxes:
                 if backend_id == params["backendNodeId"]:
                     return {"model": {"border": [x, y, x + w, y, x + w, y + h, x, y + h]}}
             raise RuntimeError("Could not compute box model.")
         if command == "DOM.getNodeForLocation":
-            hit = [bid for bid, (x, y, w, h) in self.boxes
-                   if x <= params["x"] < x + w and y <= params["y"] < y + h]
+            # Like Chrome: pointer-events: none elements are skipped unless
+            # ignorePointerEventsNone asks to hit-test them too.
+            self.hit_params.append(dict(params))
+            hit = [bid for bid, (x, y, w, h), through in self.boxes
+                   if x <= params["x"] < x + w and y <= params["y"] < y + h
+                   and (not through or params.get("ignorePointerEventsNone"))]
             if not hit:
                 raise RuntimeError("No node found at given location")
             return {"backendNodeId": hit[-1]}
@@ -189,6 +201,27 @@ class ClassifyTests(SimpleTestCase):
         self.assertFalse(view.join_enabled)           # disabled until a name is typed
         self.assertTrue(read(name_screen(join_disabled=False)).join_enabled)
 
+    def test_a_layer_that_clicks_go_through_hides_nothing(self):
+        """After "Continue as guest" Meet lays a page-wide layer with pointer-events: none
+        over everything (div.jwoaCc, dev server 2026-12-22). A real click goes through it,
+        so the name box, the camera button and "Ask to join" are all still offered."""
+        root = name_screen(join_disabled=False)
+        root["children"][0]["children"][1]["children"].append(
+            el("div", box=(0, 0, 1280, 633), click_through=True, jsname="PqclOd"))
+        view = read(root)
+        self.assertEqual(view.state, qp.NAME_BOX)
+        self.assertEqual(view.name_box.tag, "INPUT")
+        self.assertIsNotNone(view.camera_off_button)
+        self.assertTrue(view.join_enabled)
+
+    def test_a_real_overlay_still_covers(self):
+        root = name_screen(join_disabled=False)
+        root["children"][0]["children"][1]["children"].append(
+            el("div", "Getting ready...", box=(0, 0, 1280, 633)))       # takes clicks
+        view = read(root)
+        self.assertIsNone(view.name_box)
+        self.assertIsNone(view.join_button)
+
     def test_a_hidden_guest_button_is_not_offered(self):
         root = page(el("button", el("span", "Continue as guest")),       # no box
                     el("div", "Getting ready...", box=(1, 1, 200, 20)))
@@ -244,6 +277,18 @@ class QuietPageTests(SimpleTestCase):
         driver.show(page(el("div", "overlay", box=(0, 0, 1280, 633))))   # page changed
         page_._boxes = {}
         self.assertIsNone(page_.screen_point(view.guest_button, random.Random(1)))
+
+    def test_the_click_point_goes_through_a_click_through_layer(self):
+        root = name_screen()
+        root["children"][0]["children"][1]["children"].append(
+            el("div", box=(0, 0, 1280, 633), click_through=True))
+        driver = FakeCdpDriver(root)
+        page_ = qp.QuietPage(driver)
+        view = page_.snapshot()
+        self.assertIsNotNone(page_.screen_point(view.name_box, random.Random(3)))
+        # Every hit test asks Chrome to skip pointer-events: none, as a real click does.
+        self.assertTrue(driver.hit_params)
+        self.assertFalse(any(p.get("ignorePointerEventsNone") for p in driver.hit_params))
 
     def test_degenerate_boxes_are_not_drawn(self):
         self.assertIsNone(qp.box_from_quad([1, 1, 1, 1, 1, 1, 1, 1]))

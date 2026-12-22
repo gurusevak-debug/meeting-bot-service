@@ -45,14 +45,16 @@ class FakeMeet:
     """
 
     def __init__(self, clock: Clock, start: str = qp.LOADING, timeline=(), on_click=None,
-                 lost_clicks=None, unclickable=()):
+                 lost_clicks=None, unclickable=(), join_never_enabled=False):
         self.clock = clock
         self.state = start
         self.timeline = sorted(timeline)
         self.on_click = dict(on_click or {})
         self.lost_clicks = dict(lost_clicks or {})     # name -> how many clicks are lost
         self.unclickable = set(unclickable)
+        self.join_never_enabled = join_never_enabled
         self.typed = ""
+        self.enters = 0
         self.clicks: list[str] = []
         self.reads = 0
         self.read_errors = 0                            # the next N reads raise
@@ -72,7 +74,8 @@ class FakeMeet:
             view.guest_button = element("guest")
         if self.state == qp.NAME_BOX:
             view.name_box = element("name")
-            view.join_button = element("join", disabled=not self.typed)
+            view.join_button = element("join",
+                                       disabled=not self.typed or self.join_never_enabled)
             view.camera_off_button = element("camera")
         if self.state == qp.JOIN_READY:
             view.join_button = element("join")
@@ -82,6 +85,12 @@ class FakeMeet:
     def screen_point(self, el: qp.Element, rng) -> tuple[int, int] | None:
         name = el.attrs["name"]
         return None if name in self.unclickable else POINTS[name]
+
+    def enter(self) -> None:
+        """Enter in the name box with a name in it asks to join, like the button."""
+        self.enters += 1
+        if self.state == qp.NAME_BOX and self.typed:
+            self.click("join")
 
     def click(self, name: str) -> None:
         self.clicks.append(name)
@@ -121,6 +130,12 @@ class FakeHand:
         self.meet.typed += text
         self.log.append(("type", text, self.clock.now))
 
+    def press(self, key) -> None:
+        self.clock.sleep(0.1)
+        self.log.append(("press", key, self.clock.now))
+        if key == "Return":
+            self.meet.enter()
+
     def idle(self, seconds) -> None:
         self.idle_seconds += seconds
         self.clock.sleep(seconds)
@@ -153,13 +168,14 @@ class SlowJoinFlowTests(SimpleTestCase):
         self.assertEqual(hand.clicked(), ["guest", "name", "camera", "join"])
         self.assertEqual(meet.typed, NAME)
         self.assertEqual(hand.gaps, [sj.SLOW.key_gap])
-        # Nothing is touched while the page loads, and the page is looked at for 15-35 s
-        # once it is ready.
+        # Nothing is touched while the page loads, and the page is looked at for 5-10 s
+        # once it is ready (not 15-35 s: far too long when watched live).
         first_move = next(t for kind, _, t in hand.log if kind == "move")
         self.assertGreaterEqual(first_move, 20.0 + sj.SLOW.settle[0])
-        # From page open to "Ask to join": about a minute, not 20 s.
-        self.assertGreaterEqual(flow.asked_after, 45.0)
-        self.assertLess(flow.asked_after, 120.0)
+        self.assertLess(first_move, 20.0 + sj.SLOW.settle[1] + 5.0)
+        # From page open (20 s of loading here) to "Ask to join": unhurried, not slow.
+        self.assertGreaterEqual(flow.asked_after, 32.0)
+        self.assertLess(flow.asked_after, 70.0)
 
     def test_the_order_is_guest_name_camera_join(self):
         clock = Clock()
@@ -225,7 +241,7 @@ class RefusalTests(SimpleTestCase):
 
     def test_refused_while_the_bot_looks_at_the_page(self):
         clock = Clock()
-        meet = FakeMeet(clock, timeline=[(20.0, qp.CHOOSER), (30.0, qp.BLOCKED)])
+        meet = FakeMeet(clock, timeline=[(20.0, qp.CHOOSER), (24.0, qp.BLOCKED)])
         outcome, _, hand = run_join(meet, clock)
         self.assertEqual(outcome, sj.REFUSED_ON_LOAD)
         self.assertEqual(hand.clicked(), [])
@@ -314,10 +330,31 @@ class LostStepTests(SimpleTestCase):
         self.assertEqual(outcome, sj.ASKED)
         self.assertEqual(hand.clicked().count("join"), 2)
 
-    def test_an_unclickable_join_button(self):
+    def test_an_unclickable_join_button_asks_with_enter(self):
         clock = Clock()
         meet = happy_meet(clock, unclickable={"join"})
-        self.assertEqual(run_join(meet, clock)[0], sj.NO_JOIN_BUTTON)
+        outcome, flow, hand = run_join(meet, clock)
+        self.assertEqual(outcome, sj.ASKED)
+        self.assertNotIn("join", hand.clicked())
+        self.assertEqual(hand.clicked()[-1], "name")          # back into the name box
+        self.assertEqual([k for kind, k, _ in hand.log if kind == "press"], ["Return"])
+        self.assertIsNotNone(flow.asked_after)
+
+    def test_a_join_button_that_never_enables_asks_with_enter(self):
+        clock = Clock()
+        meet = happy_meet(clock, join_never_enabled=True)
+        outcome, _, hand = run_join(meet, clock)
+        self.assertEqual(outcome, sj.ASKED)
+        self.assertEqual(meet.enters, 1)
+        self.assertNotIn("join", hand.clicked())
+
+    def test_no_enter_without_a_typed_name(self):
+        """No name box (so nothing typed) and an unclickable join button: give up."""
+        clock = Clock()
+        meet = happy_meet(clock, timeline=[(10.0, qp.JOIN_READY)], unclickable={"join"})
+        outcome, _, hand = run_join(meet, clock)
+        self.assertEqual(outcome, sj.NO_JOIN_BUTTON)
+        self.assertFalse([k for kind, k, _ in hand.log if kind == "press"])
 
     def test_an_unclickable_name_box(self):
         clock = Clock()

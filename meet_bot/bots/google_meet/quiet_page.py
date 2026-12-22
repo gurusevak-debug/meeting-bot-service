@@ -334,10 +334,18 @@ class QuietPage:
         return self.hits(element, box.x + box.width / 2, box.y + box.height / 2)
 
     def hits(self, element: Element, x: float, y: float) -> bool:
-        """True when a click at page point (x, y) would land on `element` (or inside it)."""
+        """True when a click at page point (x, y) would land on `element` (or inside it).
+
+        The hit test skips elements with ``pointer-events: none``, as a real click does.
+        After "Continue as guest" Meet lays a transparent page-wide layer
+        (``div.jwoaCc``) over everything; clicks go through it. Hit-testing it as well
+        (``ignorePointerEventsNone: true``) made the name box, the camera button and
+        "Ask to join" all look covered, and every join stopped at the name box (dev
+        server, 2026-12-22).
+        """
         try:
             hit = self._cdp("DOM.getNodeForLocation",
-                            {"x": int(x), "y": int(y), "ignorePointerEventsNone": True})
+                            {"x": int(x), "y": int(y), "ignorePointerEventsNone": False})
         except Exception:
             return False
         doc = self.last_document

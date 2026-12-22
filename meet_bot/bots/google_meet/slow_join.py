@@ -4,9 +4,10 @@ The slow, quiet guest join (TASK-003).
 One join attempt, the way a person does it, on a page that has just been opened:
 
 1. wait for Meet's pre-join page to be ready ("Getting ready..." can last 20 s or more);
-2. look at it for a while (15-35 s), the hand resting and drifting a little;
+2. look at it for a moment (5-10 s), the hand resting and drifting a little;
 3. click "Continue as guest", type the name at human speed, turn the camera off;
-4. rest the pointer on "Ask to join" for a moment, click it;
+4. rest the pointer on "Ask to join" for a moment, click it (if the button cannot be
+   clicked, press Enter in the name box, which asks to join too);
 5. watch for up to 30 s: the waiting room means "asked", "You can't join this video call"
    or being sent off meet.google.com means "refused".
 
@@ -53,7 +54,9 @@ class JoinPace:
     name: str
     page_ready_timeout: float = 90.0   # "Getting ready..." took >20 s on the dev server
     poll: Range = (2.0, 3.5)           # between two quiet page reads
-    settle: Range = (15.0, 35.0)       # looking at the page before the first click
+    # Looking at the page before the first click. Was 15-35 s: on top of a ~10 s page
+    # load that felt far too long when watched live (2026-12-22).
+    settle: Range = (5.0, 10.0)
     after_guest: Range = (3.0, 7.0)
     name_box_timeout: float = 30.0
     before_typing: Range = (0.8, 2.0)
@@ -137,7 +140,7 @@ class GuestJoin:
 
     page:  `snapshot() -> PageView` and `screen_point(element, rng) -> (x, y) | None`
            (quiet_page.QuietPage);
-    human: `move_to(x, y)`, `click()`, `type_text(text, gap)`, `idle(seconds)`
+    human: `move_to(x, y)`, `click()`, `press(key)`, `type_text(text, gap)`, `idle(seconds)`
            (human_input.HumanInput).
     """
 
@@ -242,11 +245,13 @@ class GuestJoin:
             if early:
                 return early
 
+        typed = False
         if view.state == qp.NAME_BOX:
             if not self._click(view.name_box, "the name box"):
                 return NO_NAME_BOX
             self._pause(self.pace.before_typing)
             self.human.type_text(self.display_name, gap=self.pace.key_gap)
+            typed = True
             logger.info("Typed display name (human input): %s", self.display_name)
             self._pause(self.pace.after_name)
             view = self._read() or view
@@ -257,12 +262,13 @@ class GuestJoin:
 
         view = self._wait_for(lambda v: v.state in terminal or v.join_enabled,
                               self.pace.join_button_timeout)
-        if view is None:
+        if view is None and not typed:
             return NO_JOIN_BUTTON
-        early = self._early_outcome(view)
-        if early:
-            return early
-        return self._ask_and_watch(view)
+        if view is not None:
+            early = self._early_outcome(view)
+            if early:
+                return early
+        return self._ask_and_watch(view, typed)
 
     def _continue_as_guest(self, view: qp.PageView, after: set[str]) -> qp.PageView | None:
         """Click "Continue as guest" (a second time if the first click was lost) and wait
@@ -298,17 +304,47 @@ class GuestJoin:
             return IN_MEETING
         return None
 
-    def _ask_and_watch(self, view: qp.PageView) -> str:
-        """Rest on "Ask to join", click it, then watch for the answer."""
-        point = self.page.screen_point(view.join_button, self.rng)
-        if point is None:
-            return NO_JOIN_BUTTON
-        self.human.move_to(*point)
+    def _join_point(self, view: qp.PageView | None) -> tuple[int, int] | None:
+        if view is None or not view.join_enabled:
+            return None
+        try:
+            return self.page.screen_point(view.join_button, self.rng)
+        except Exception as exc:
+            logger.info("Could not place the pointer on the join button: %s",
+                        type(exc).__name__)
+            return None
+
+    def _enter_in_name_box(self) -> bool:
+        """Ask to join with Enter in the name box (Meet submits the name form on Enter)."""
+        view = self._read()
+        if view is None or view.name_box is None:
+            return False
+        if not self._click(view.name_box, "the name box (to press Enter)"):
+            return False
         self._pause(self.pace.hover_join)
-        self.human.click()
+        self.human.press("Return")
+        logger.info("Pressed Enter in the name box to ask to join")
+        return True
+
+    def _ask_and_watch(self, view: qp.PageView | None, typed: bool = False) -> str:
+        """Rest on "Ask to join", click it, then watch for the answer.
+
+        When the button never becomes clickable (covered by a toast, or never enabled) but
+        the name was typed, Enter in the name box asks to join instead.
+        """
+        point = self._join_point(view)
+        if point is not None:
+            self.human.move_to(*point)
+            self._pause(self.pace.hover_join)
+            self.human.click()
+            how = "Clicked the join button"
+        elif typed and self._enter_in_name_box():
+            how = "Pressed Enter in the name box"
+        else:
+            logger.info("No clickable join button")
+            return NO_JOIN_BUTTON
         self.asked_after = self._clock() - self.started_at
-        logger.info("Clicked the join button (human input) %.0f s after the page opened",
-                    self.asked_after)
+        logger.info("%s (human input) %.0f s after the page opened", how, self.asked_after)
 
         asked_at = self._clock()
         clicked_again = False

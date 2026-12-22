@@ -40,7 +40,7 @@ venv/bin/python meet_bot/manage.py test bots
   - You should see: pure tests for the motion schedule and for `idle()` staying on screen.
 
 - [x] 3.3 **Slow join flow** (`bots/google_meet/slow_join.py`, `test_slow_join.py`)
-  - What: one attempt = open the link once → wait quietly for the page (up to 90 s) → idle 15–35 s
+  - What: one attempt = open the link once → wait quietly for the page (up to 90 s) → idle 5–10 s (was 15–35 s)
     → *Continue as guest* → name → camera off → rest on *Ask to join* → click → watch up to 30 s
     for refusal or the waiting room. Pace `slow` (default) or `fast` (`MEETBOT_JOIN_PACE`).
   - Why: fixes the missed guest button (it shows after >20 s on the server) and the 3-second
@@ -75,8 +75,20 @@ venv/bin/python meet_bot/manage.py test bots
   screens): slow pace asked 44 s after the page opened (page ready in 4 s); every click a real
   trusted click; no `window.cdc_*` globals; `navigator.webdriver` false; Chrome time zone
   Asia/Calcutta (the same zone as Asia/Kolkata); quiet lobby read `waiting`.
-  Open: rebuild the dev server container (needs approval), then the server test from the plan:
-  5 fast vs 5 slow joins into one test meeting with someone admitting.
+  Dev server rebuilt with `b47550e` (2026-12-22).
+  First real meeting (bots 25 and 26, 2026-12-22): every attempt clicked *Continue as guest*,
+  then ended `no_name_box`. Cause: after that click Meet lays a transparent page-wide layer
+  (`div.jwoaCc`, `pointer-events: none`) over the page. Our hit test passed
+  `ignorePointerEventsNone: true`, so it counted that layer as covering everything and the
+  name box, camera button and *Ask to join* all looked hidden. Fixed: the hit test now skips
+  `pointer-events: none` like a real click (`test_quiet_page.py` models such layers). Also:
+  idle before the first click cut to 5–10 s (the 15–35 s felt far too long when watched), and
+  if *Ask to join* cannot be clicked after the name was typed, Enter in the name box asks.
+  Checked on the real Meet page on the server, stopping before *Ask to join*: guest clicked
+  16 s after the page opened, "Guru Bot" typed, camera off, *Ask to join* enabled and
+  clickable at 35 s. 1245 tests green.
+  Open: the server test from the plan: 5 fast vs 5 slow joins into one test meeting with
+  someone admitting.
 
 ## Notes from the build
 - Also added: a `denied` page state. "Someone in the call denied your request to join" or

@@ -73,7 +73,7 @@ Copy `.env.example` to `.env` and fill it in. Take the values from the secret st
 - `MEETBOT_CHROME_TIMEZONE=Asia/Kolkata`: Chrome's time zone matches the server's Mumbai IP. Only Chrome gets it; logs stay in UTC.
 - `MEETBOT_PATCH_CHROMEDRIVER=true` (the default): the bot removes ChromeDriver's automation marker before Chrome starts. It writes a patched copy of the driver to `/home/app/.cache/meetbot` inside the container. No image change is needed, and every new driver version is patched automatically.
 - **Leave empty:** `MEETBOT_CHROME_PROFILE_DIR` (guest only, no Google login) and `CHROMEDRIVER_PATH`. On a laptop `CHROMEDRIVER_PATH` points to a local file that does not exist in the container. Empty means Selenium Manager fetches the matching driver, and the bot patches it.
-- **Backend:** set `MEETBOT_JOIN_LEAD_SECONDS=60` in the backend, so the bot is sent about a minute before the start. The slow join takes about 60–75 s to ask, so the request arrives near the start time. Don't send it more than a few minutes early: after about 10 minutes on one screen, Meet asks "Are you still there?" and sends the guest home.
+- **Backend:** set `MEETBOT_JOIN_LEAD_SECONDS=60` in the backend, so the bot is sent about a minute before the start. The slow join takes about 35–45 s to ask, so the request arrives just before the start time. Don't send it more than a few minutes early: after about 10 minutes on one screen, Meet asks "Are you still there?" and sends the guest home.
 
 **Optional:**
 - `MEETBOT_JOIN_ATTEMPTS` (default 3) and `MEETBOT_JOIN_RETRY_PAUSE_SECONDS` (default 45). Each retry runs in a fresh browser. `MEETBOT_BLOCKED_RELOADS` is gone.

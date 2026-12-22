@@ -123,7 +123,7 @@ meet-bot/
   `test_activity_tracker.py`, `test_activity_recorder.py`, `test_activity_wiring.py` and the
   property test `test_capture_isolation_properties.py` (Property 17).
 - **Slow, quiet guest join (TASK-003).** Guest only, no Google profile (decided 2026-12-22).
-  `google_meet/slow_join.py` runs one attempt (about 1 min, `MEETBOT_JOIN_PACE`) with the real
+  `google_meet/slow_join.py` runs one attempt (about 40 s, `MEETBOT_JOIN_PACE`) with the real
   X11 mouse and keyboard (`human_input.py`), reading the page ONLY through DevTools DOM commands
   (`quiet_page.py`). Before the bot is admitted, never run a script or a Selenium element search
   in the Meet page; use `QuietPage`. Retries (`MEETBOT_JOIN_ATTEMPTS`) each run in a fresh
